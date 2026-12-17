@@ -1,1561 +1,1238 @@
-import { SVGToGCode } from './svg-to-gcode.js';
-import { HPGLConverter } from './hpgl-converter.js';
+import {
+    Design, bakeDesign, recolorGeom, buildJob, toHPGL, toGCode, toSVG, parseGCode, parseHPGL,
+    colorName, colorDistance, luminance, pathsBounds, travelLength, machineTransform,
+} from './core.js';
+import { SerialManager } from './serial.js';
+import { initTrace } from './trace-ui.js';
 
-class Design {
-    constructor(id, name, lines) {
-        this.id = id;
-        this.name = name;
-        this.rawLines = lines;
-        
-        this.colors = new Set();
-        lines.forEach(line => {
-            if (line.startsWith('; COLOR:')) {
-                this.colors.add(line.split(':')[1].trim());
-            }
-        });
-        if (this.colors.size === 0) this.colors.add('#f8fafc'); // Default fallback
-        this.activeColors = new Set(this.colors);
+const $ = (id) => document.getElementById(id);
+const fmt = (n, d = 1) => (Math.round(n * 10 ** d) / 10 ** d).toString();
+const LINE_ENDINGS = { crlf: '\r\n', lf: '\n', cr: '\r' };
 
-        this.x = 0; // mm
-        this.y = 0; // mm
-        this.scale = 1.0;
-        this.rotation = 0; // degrees
-        this.bbox = this.calculateBBox();
-        this._optimizedLines = null;
-    }
+// ═══ Settings ════════════════════════════════════════════════════════════════
+const SETTINGS_KEY = 'rabbit-driver-settings-v2';
+const DEFAULTS = {
+    materialW: 300, materialH: 300, cutMode: 'layers', weedBorder: false, weedMargin: 3, regMarks: false,
+    mirror: false, optimize: true, overcutOn: false, overcut: 0.5, protocol: 'hpgl', baudRate: '9600',
+    flowControl: 'hardware', lineEnding: 'crlf', rotate90: true, dtr: true, rts: true, throttleOn: false,
+    throttleDelay: 50, park: 'start', hpglSpeed: '', hpglForce: '', penPerLayer: false, gFeed: '',
+    gPenUp: '', gPenDown: '', gWaitOk: false, svgUnits: 'mm', jogStep: '10', showFill: false,
+    showTravel: false, showGrid: true,
+};
+const S = (() => {
+    try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') }; }
+    catch { return { ...DEFAULTS }; }
+})();
+const saveSettings = () => { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(S)); } catch { } };
 
-    get lines() {
-        // Filter raw lines based on active colors
-        const filteredLines = [];
-        let currentColor = Array.from(this.colors)[0];
-
-        for (const line of this.rawLines) {
-            if (line.startsWith('; COLOR:')) {
-                currentColor = line.split(':')[1].trim();
-                if (this.activeColors.has(currentColor)) filteredLines.push(line);
-                continue;
-            }
-            if (this.activeColors.has(currentColor)) {
-                filteredLines.push(line);
-            }
-        }
-
-        const optimize = document.getElementById('optimizePath')?.checked;
-        if (optimize) {
-            if (!this._optimizedLines) {
-                this._optimizedLines = this.optimizePaths(filteredLines);
-            }
-            return this._optimizedLines;
-        }
-        return filteredLines;
-    }
-    
-    invalidateOptimization() {
-        this._optimizedLines = null;
-        this._geometry = null;
-    }
-
-    invalidateGeometry() {
-        this._geometry = null;
-    }
-
-    /** Build (or return cached) typed-array geometry for fast canvas rendering. */
-    _buildGeometry() {
-        if (this._geometry) return this._geometry;
-
-        const palette = Array.from(this.colors);
-        const xs = [], ys = [], cmds = [], colorIdxArr = [];
-        let curColorIdx = 0;
-        let prevX = 0, prevY = 0;
-
-        for (const line of this.rawLines) {
-            if (line.startsWith('; COLOR:')) {
-                const c = line.split(':')[1].trim();
-                const idx = palette.indexOf(c);
-                curColorIdx = idx === -1 ? 0 : idx;
-                continue;
-            }
-            const upLine = line.toUpperCase();
-            const isG0 = /^G0(?:\s|$)/.test(upLine);
-            const isG1 = /^G1(?:\s|$)/.test(upLine);
-            if (!isG0 && !isG1) continue;
-
-            const xm = line.match(/X([-+]?[0-9]*\.?[0-9]+)/i);
-            const ym = line.match(/Y([-+]?[0-9]*\.?[0-9]+)/i);
-            const nx = xm ? parseFloat(xm[1]) : prevX;
-            const ny = ym ? parseFloat(ym[1]) : prevY;
-            xs.push(nx); ys.push(ny);
-            cmds.push(isG0 ? 0 : 1);
-            colorIdxArr.push(curColorIdx);
-            prevX = nx; prevY = ny;
-        }
-
-        this._geometry = {
-            xs: new Float32Array(xs),
-            ys: new Float32Array(ys),
-            cmds: new Uint8Array(cmds),
-            colorIdx: new Uint16Array(colorIdxArr),
-            palette,
-        };
-        return this._geometry;
-    }
-
-    optimizePaths(lines) {
-        const header = [];
-        const subPaths = [];
-        let current = [];
-        let foundFirstMove = false;
-
-        lines.forEach(line => {
-            const upLine = line.toUpperCase();
-            const isMove = /^(G[0-3])(?:\s|$)/.test(upLine);
-            const hasX = /X([-+]?[0-9]*\.?[0-9]+)/i.test(line);
-            const hasY = /Y([-+]?[0-9]*\.?[0-9]+)/i.test(line);
-            if (!foundFirstMove && !isMove && !hasX && !hasY) { header.push(line); return; }
-            foundFirstMove = true;
-            if (/^G0(?:\s|$)/.test(upLine)) {
-                if (current.length > 0) subPaths.push(current);
-                current = [line];
-            } else if (isMove || hasX || hasY) {
-                current.push(line);
-            } else if (current.length > 0) {
-                current.push(line);
-            }
-        });
-        if (current.length > 0) subPaths.push(current);
-        if (subPaths.length <= 1) return lines;
-
-        // Safety cap: skip sort if too many paths (already fast enough)
-        if (subPaths.length > 60000) {
-            console.warn('[optimizePaths] Too many paths to sort, skipping.');
-            return lines;
-        }
-
-        // Extract start points
-        const getFirstXY = (path) => {
-            for (const ln of path) {
-                const xm = ln.match(/X([-+]?[0-9]*\.?[0-9]+)/i);
-                const ym = ln.match(/Y([-+]?[0-9]*\.?[0-9]+)/i);
-                if (xm && ym) return { x: parseFloat(xm[1]), y: parseFloat(ym[1]) };
-            }
-            return { x: 0, y: 0 };
-        };
-        const getLastXY = (path) => {
-            for (let i = path.length - 1; i >= 0; i--) {
-                const xm = path[i].match(/X([-+]?[0-9]*\.?[0-9]+)/i);
-                const ym = path[i].match(/Y([-+]?[0-9]*\.?[0-9]+)/i);
-                if (xm && ym) return { x: parseFloat(xm[1]), y: parseFloat(ym[1]) };
-            }
-            return { x: 0, y: 0 };
-        };
-
-        // Build flat k-d tree over start points
-        const n = subPaths.length;
-        const pts = subPaths.map((p, i) => { const s = getFirstXY(p); return { x: s.x, y: s.y, idx: i }; });
-
-        const buildKD = (arr, depth = 0) => {
-            if (arr.length === 0) return null;
-            if (arr.length === 1) return { pt: arr[0], left: null, right: null };
-            const axis = depth % 2;
-            arr.sort((a, b) => axis === 0 ? a.x - b.x : a.y - b.y);
-            const mid = arr.length >> 1;
-            return {
-                pt: arr[mid],
-                left: buildKD(arr.slice(0, mid), depth + 1),
-                right: buildKD(arr.slice(mid + 1), depth + 1),
-            };
-        };
-
-        const nnSearch = (node, qx, qy, best, depth = 0) => {
-            if (!node) return best;
-            const d = Math.hypot(node.pt.x - qx, node.pt.y - qy);
-            if (!node.pt._visited && d < best.dist) best = { dist: d, pt: node.pt };
-            const axis = depth % 2;
-            const diff = axis === 0 ? qx - node.pt.x : qy - node.pt.y;
-            const [near, far] = diff <= 0 ? [node.left, node.right] : [node.right, node.left];
-            best = nnSearch(near, qx, qy, best, depth + 1);
-            if (diff * diff < best.dist) best = nnSearch(far, qx, qy, best, depth + 1);
-            return best;
-        };
-
-        const tree = buildKD([...pts]);
-        const optimized = [...header];
-        let curX = 0, curY = 0;
-
-        for (let count = 0; count < n; count++) {
-            const best = nnSearch(tree, curX, curY, { dist: Infinity, pt: null });
-            if (!best.pt) break;
-            best.pt._visited = true;
-            const path = subPaths[best.pt.idx];
-            optimized.push(...path);
-            const end = getLastXY(path);
-            curX = end.x; curY = end.y;
-        }
-
-        return optimized;
-    }
-
-    calculateBBox() {
-        let x = 0, y = 0;
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        const coordRegex = /([XYZ])([-+]?[0-9]*\.?[0-9]+)/gi;
-
-        this.rawLines.forEach(line => {
-            const upLine = line.toUpperCase();
-            const isMove = /^(G[0-3])(?:\s|$)/.test(upLine);
-            const hasX = /X([-+]?[0-9]*\.?[0-9]+)/i.test(line);
-            const hasY = /Y([-+]?[0-9]*\.?[0-9]+)/i.test(line);
-
-            if (isMove || hasX || hasY) {
-                let match;
-                coordRegex.lastIndex = 0;
-                while ((match = coordRegex.exec(line)) !== null) {
-                    const axis = match[1].toUpperCase();
-                    const val = parseFloat(match[2]);
-                    if (axis === 'X') x = val;
-                    if (axis === 'Y') y = val;
-                }
-                minX = Math.min(minX, x);
-                minY = Math.min(minY, y);
-                maxX = Math.max(maxX, x);
-                maxY = Math.max(maxY, y);
-            }
-        });
-
-        if (minX === Infinity) return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 };
-        return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
-    }
+function jobOpts() {
+    const wm = S.weedBorder ? Math.max(0, +S.weedMargin || 0) : 0;
+    return {
+        materialW: Math.max(1, +S.materialW || 300), materialH: Math.max(1, +S.materialH || 300),
+        mirror: S.mirror, rotate90: S.rotate90, optimize: S.optimize,
+        overcut: S.overcutOn ? Math.max(0, +S.overcut || 0) : 0,
+        weedBorder: S.weedBorder, weedMargin: wm, regMarks: S.regMarks,
+        hpglSpeed: S.hpglSpeed, hpglForce: S.hpglForce, penPerLayer: S.penPerLayer, park: S.park,
+        gFeed: S.gFeed, gPenUp: S.gPenUp, gPenDown: S.gPenDown, lineEnding: LINE_ENDINGS[S.lineEnding] || '\r\n',
+    };
+}
+/** space the weed border / registration marks need around a design */
+function extrasPad() {
+    const wm = S.weedBorder ? Math.max(0, +S.weedMargin || 0) : 0;
+    return S.regMarks ? wm + 15 : wm + 2;
 }
 
-class SerialManager {
-    constructor() {
-        this.port = null;
-        this.reader = null;
-        this.writer = null;
-        this.isConnected = false;
-        this.onLog = null;
-        this.onProgress = null; // Progress callback (sent, total)
-        this.lineEnding = '\r\n';
-        this.CHUNK_SIZE = 4096; // 4KB chunks for bulk send
+// ═══ State + history ═════════════════════════════════════════════════════════
+const state = { designs: [], sel: new Set(), layers: [] };
+const history = { past: [], future: [] };
+const byId = (id) => state.designs.find(d => d.id === id);
+const selected = () => state.designs.filter(d => state.sel.has(d.id));
+
+const snapshot = () => ({ designs: state.designs.map(d => d.snapshot()), layers: state.layers.map(l => ({ ...l })), sel: [...state.sel] });
+function pushHistory(snap = snapshot()) {
+    history.past.push(snap);
+    if (history.past.length > 150) history.past.shift();
+    history.future.length = 0;
+    updateUndoButtons();
+}
+function restore(s) {
+    state.designs = s.designs.map(Design.fromSnapshot);
+    state.layers = s.layers.map(l => ({ ...l }));
+    state.sel = new Set(s.sel.filter(id => byId(id)));
+    changed();
+}
+function undo() { if (!history.past.length) return; history.future.push(snapshot()); restore(history.past.pop()); updateUndoButtons(); }
+function redo() { if (!history.future.length) return; history.past.push(snapshot()); restore(history.future.pop()); updateUndoButtons(); }
+function updateUndoButtons() { $('undoBtn').disabled = !history.past.length; $('redoBtn').disabled = !history.future.length; }
+
+function syncLayers() {
+    const seen = new Set(), present = [];
+    for (const d of state.designs) for (const c of d.colors) if (!seen.has(c)) { seen.add(c); present.push(c); }
+    const kept = state.layers.filter(l => seen.has(l.color));
+    for (const c of present) {
+        if (kept.some(l => l.color === c)) continue;
+        let name = colorName(c), n = 2;
+        while (kept.some(l => l.name === name)) name = `${colorName(c)} ${n++}`;
+        kept.push({ color: c, name, enabled: true });
     }
-
-    async connect(baudRate = 9600, flowControl = 'hardware') {
-        try {
-            if (this.onLog) this.onLog('Requesting Serial Port...', 'info');
-            this.port = await navigator.serial.requestPort();
-
-            if (this.onLog) this.onLog(`Opening port at ${baudRate} baud...`, 'info');
-            await this.port.open({
-                baudRate,
-                dataBits: 8,
-                stopBits: 1,
-                parity: 'none',
-                flowControl: flowControl
-            });
-
-            this.writer = this.port.writable.getWriter();
-            this.isConnected = true;
-            this.readLoop();
-            if (this.onLog) this.onLog('Serial Port Opened Successfully.', 'info');
-            return true;
-        } catch (err) {
-            let errorMsg = err.message || 'Unknown Error';
-            if (err.name === 'NotFoundError') errorMsg = 'No port selected.';
-            if (err.name === 'InvalidStateError') errorMsg = 'Port already open.';
-            if (err.name === 'SecurityError') errorMsg = 'Access denied by browser security.';
-
-            console.error('Serial Connection Failed:', err);
-            if (this.onLog) this.onLog(`Connection Failed: ${errorMsg}`, 'error');
-            return false;
-        }
-    }
-
-    async readLoop() {
-        while (this.port.readable && this.isConnected) {
-            this.reader = this.port.readable.getReader();
-            try {
-                while (true) {
-                    const { value, done } = await this.reader.read();
-                    if (done) break;
-                    const text = new TextDecoder().decode(value);
-                    if (this.onLog) this.onLog(text, 'received');
-                }
-            } catch (err) {
-                console.error('Read Error:', err);
-            } finally {
-                this.reader.releaseLock();
-            }
-        }
-    }
-
-    async send(data) {
-        if (!this.isConnected || !this.writer) return;
-        const encoder = new TextEncoder();
-        const bytes = encoder.encode(data + this.lineEnding);
-        await this.writer.write(bytes);
-        if (this.onLog) this.onLog(data, 'sent', bytes);
-    }
-
-    /**
-     * Send raw bytes without adding line ending. Used for bulk transfer.
-     */
-    async sendRaw(bytes) {
-        if (!this.isConnected || !this.writer) return;
-        await this.writer.write(bytes);
-    }
-
-    /**
-     * Bulk send: accepts a plain string OR a generator that yields string chunks.
-     * Hardware flow control (RTS/CTS) paces the transfer.
-     * Returns true on success, false if aborted.
-     *
-     * Uses MessageChannel for yielding instead of setTimeout(0).
-     * MessageChannel tasks are NOT throttled in background tabs — Chrome clamps
-     * setTimeout to ≥1 s after ~1 min in background, which would stall the cut job.
-     */
-    async sendBulk(dataOrGen, abortCheck) {
-        if (!this.isConnected || !this.writer) return;
-        const encoder = new TextEncoder();
-        const isGen = typeof dataOrGen !== 'string';
-        const iterable = isGen ? dataOrGen : [dataOrGen];
-        const totalEstimate = isGen ? null : encoder.encode(dataOrGen).byteLength;
-        let totalSent = 0;
-
-        if (!isGen && this.onLog) this.onLog(`Bulk sending ${totalEstimate} bytes...`, 'info');
-
-        // Background-tab-safe yield: MessageChannel is not throttled unlike setTimeout(0)
-        const mcYield = () => new Promise(resolve => {
-            const mc = new MessageChannel();
-            mc.port1.onmessage = resolve;
-            mc.port2.postMessage(null);
-        });
-
-        for (const chunk of iterable) {
-            if (abortCheck && abortCheck()) {
-                if (this.onLog) this.onLog('Bulk send aborted.', 'info');
-                return false;
-            }
-            const bytes = encoder.encode(chunk);
-            let offset = 0;
-            while (offset < bytes.byteLength) {
-                if (abortCheck && abortCheck()) {
-                    if (this.onLog) this.onLog('Bulk send aborted.', 'info');
-                    return false;
-                }
-                const end = Math.min(offset + this.CHUNK_SIZE, bytes.byteLength);
-                await this.writer.write(bytes.slice(offset, end));
-                totalSent += end - offset;
-                offset = end;
-                if (this.onProgress && totalEstimate) this.onProgress(totalSent, totalEstimate);
-
-                const throttled = document.getElementById('serialThrottle')?.checked;
-                if (throttled) {
-                    // Safety Throttle: intentionally slow — setTimeout is fine here
-                    const delay = parseInt(document.getElementById('throttleDelay')?.value || '50');
-                    await new Promise(r => setTimeout(r, delay));
-                } else {
-                    // Normal mode: yield without background-tab throttling
-                    await mcYield();
-                }
-            }
-        }
-
-        if (this.onLog) this.onLog(`Bulk send complete: ${totalSent} bytes sent.`, 'info');
-        return true;
-    }
-
-
-
-    async setSignals(signals) {
-        if (!this.isConnected || !this.port) return;
-        try {
-            await this.port.setSignals(signals);
-            if (this.onLog) this.onLog(`Signals set: ${JSON.stringify(signals)}`, 'info');
-        } catch (err) {
-            console.error('Failed to set signals:', err);
-        }
-    }
-
-    async disconnect() {
-        this.isConnected = false;
-        if (this.reader) await this.reader.cancel();
-        if (this.writer) this.writer.releaseLock();
-        if (this.port) await this.port.close();
-    }
+    state.layers = kept;
 }
 
-class GCodeHandler {
-    constructor(canvas) {
-        this.canvas = canvas;
-        this.ctx = canvas.getContext('2d');
-        this.designs = [];
-        this.selectedIndices = new Set();
-        this.canvasWidth = 300; // Virtual canvas size (mm)
-        this.canvasHeight = 300;
+/** call after any change to designs / layers */
+function changed({ keepJob = false } = {}) {
+    syncLayers();
+    if (!keepJob) invalidateJob();
+    renderObjects();
+    renderLayers();
+    syncArrange();
+    $('emptyState').hidden = state.designs.length > 0;
+    requestDraw();
+}
 
-        // View transform
-        this.viewZoom = 1.0;
-        this.viewPan = { x: 0, y: 0 }; // In canvas pixels
-
-        this.isDragging = false;
-        this.isResizing = false;
-        this.isPanning = false;
-        this.isBoxSelecting = false;
-        this.boxStart = { x: 0, y: 0 };
-        this.boxEnd = { x: 0, y: 0 };
-
-        this.lastMousePos = { x: 0, y: 0 };
-        this.mirrorX = document.getElementById('mirrorX')?.checked || false;
-        this.mirrorY = document.getElementById('mirrorY')?.checked || true;
+// ═══ Job cache (for preview of weed border / marks, stats, travel) ═══════════
+let jobCache = null, jobTimer = null;
+const totalPoints = () => state.designs.reduce((s, d) => s + d.geom.points, 0);
+function invalidateJob() {
+    jobCache = null;
+    clearTimeout(jobTimer);
+    jobTimer = setTimeout(() => { getJob(); updateStats(); renderLayers(); requestDraw(); }, 160);
+}
+function getJob() {
+    if (!jobCache) jobCache = buildJob(state.designs, state.layers, jobOpts());
+    return jobCache;
+}
+function updateStats() {
+    const job = jobCache;
+    if (!job || !job.layers.length) { $('jobStats').textContent = state.designs.length ? 'All layers hidden' : 'No paths'; $('outsideBadge').hidden = true; return; }
+    let travel = 0;
+    if (S.cutMode === 'all') travel = travelLength([...job.layers.flatMap(l => l.paths), ...job.extras]);
+    else travel = job.layers.reduce((s, l) => s + travelLength([...l.paths, ...job.extras]), 0);
+    let txt = `${job.stats.paths.toLocaleString()} paths · cut ${fmt(job.stats.cutLen / 1000, 2)} m · travel ${fmt(travel / 1000, 2)} m`;
+    if (+S.hpglSpeed > 0 && S.protocol === 'hpgl') {
+        const sec = (job.stats.cutLen + travel) / (+S.hpglSpeed * 10);
+        txt += ` · ≈ ${sec < 90 ? Math.ceil(sec) + ' s' : Math.ceil(sec / 60) + ' min'}`;
     }
+    if (job.ext) txt += ` · job ${fmt(job.ext.w, 0)} × ${fmt(job.ext.h, 0)} mm`;
+    $('jobStats').textContent = txt;
+    $('outsideBadge').hidden = !job.outside;
+}
 
-    addDesign(name, lines) {
-        const id = Date.now() + Math.random();
-        const design = new Design(id, name, lines);
-        this.designs.push(design);
-        this.selectedIndices.clear();
-        this.selectedIndices.add(this.designs.length - 1);
-        this.syncInputs();
-        this.draw();
-        return design;
-    }
+// ═══ Canvas / view ═══════════════════════════════════════════════════════════
+const canvas = $('previewCanvas');
+const ctx = canvas.getContext('2d');
+const wrap = $('canvasWrap');
+const view = { s: 1, ox: 0, oy: 0, w: 0, h: 0, dpr: 1, fitS: 1 };
+const w2s = (x, y) => [view.ox + x * view.s, view.oy - y * view.s];
+const s2w = (px, py) => [(px - view.ox) / view.s, (view.oy - py) / view.s];
 
-    getSelected() {
-        const firstIdx = Array.from(this.selectedIndices)[0];
-        return this.designs[firstIdx] ?? null;
-    }
+function fitView() {
+    const W = +S.materialW || 300, H = +S.materialH || 300, pad = 46;
+    view.s = Math.max(0.05, Math.min((view.w - pad * 2) / W, (view.h - pad * 2 - 20) / H));
+    view.fitS = view.s;
+    view.ox = (view.w - W * view.s) / 2;
+    view.oy = (view.h + H * view.s) / 2 + 4;
+    updateZoomLabel();
+    requestDraw();
+}
+function zoomAt(px, py, f) {
+    const [wx, wy] = s2w(px, py);
+    view.s = Math.min(Math.max(view.s * f, view.fitS * 0.1), view.fitS * 80);
+    view.ox = px - wx * view.s; view.oy = py + wy * view.s;
+    updateZoomLabel();
+    requestDraw();
+}
+const updateZoomLabel = () => { $('zoomLabel').textContent = Math.round(view.s / view.fitS * 100) + '%'; };
 
-    deleteSelected() {
-        if (this.selectedIndices.size > 0) {
-            const sorted = Array.from(this.selectedIndices).sort((a, b) => b - a);
-            sorted.forEach(idx => this.designs.splice(idx, 1));
-            this.selectedIndices.clear();
-            this.syncInputs();
-            this.draw();
-        }
-    }
+let fitted = false;
+new ResizeObserver(() => {
+    const r = wrap.getBoundingClientRect();
+    view.dpr = window.devicePixelRatio || 1;
+    const oldW = view.w, oldH = view.h;
+    view.w = r.width; view.h = r.height;
+    canvas.width = Math.round(r.width * view.dpr); canvas.height = Math.round(r.height * view.dpr);
+    if (!fitted && r.width > 0) { fitted = true; fitView(); }
+    else { view.ox += (view.w - oldW) / 2; view.oy += (view.h - oldH) / 2; requestDraw(); }
+}).observe(wrap);
 
-    ungroupSelected() {
-        const selected = this.getSelected();
-        if (!selected) return;
+let drawQueued = false;
+function requestDraw() { if (!drawQueued) { drawQueued = true; requestAnimationFrame(() => { drawQueued = false; draw(); }); } }
 
-        const subPaths = [];
-        let currentPath = [];
-        const header = [];
-        let foundFirstMove = false;
+const SHEET = '#f4f3ef', ACCENT = '#ff6a3d', MARK = '#1d8cf8';
 
-        selected.rawLines.forEach(line => {
-            const upLine = line.toUpperCase();
-            if (!foundFirstMove && !/^(G0|G1)(?:\s|$)/.test(upLine)) {
-                header.push(line);
-                return;
-            }
-            foundFirstMove = true;
+function niceStep(minPx) {
+    for (const st of [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]) if (st * view.s >= minPx) return st;
+    return 1000;
+}
 
-            if (/^G0(?:\s|$)/.test(upLine)) {
-                if (currentPath.length > 0) subPaths.push(currentPath);
-                currentPath = [line];
-            } else if (/^G1(?:\s|$)/.test(upLine)) {
-                currentPath.push(line);
-            } else {
-                if (currentPath.length > 0) {
-                    currentPath.push(line);
-                }
-            }
-        });
-        if (currentPath.length > 0) subPaths.push(currentPath);
+function draw() {
+    const { dpr, w, h } = view;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const W = +S.materialW || 300, H = +S.materialH || 300;
+    const [sx0, sy0] = w2s(0, H);
+    const sw = W * view.s, sh = H * view.s;
 
-        if (subPaths.length <= 1) return; // Nothing to ungroup
+    // sheet
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,.5)'; ctx.shadowBlur = 24; ctx.shadowOffsetY = 6;
+    ctx.fillStyle = SHEET; ctx.fillRect(sx0, sy0, sw, sh);
+    ctx.restore();
 
-        // Create new designs for each subpath
-        const newDesigns = subPaths.map((pathLines, i) => {
-            const d = new Design(Date.now() + i + Math.random(), `${selected.name} (part ${i + 1})`, [...header, ...pathLines]);
-            d.scale = selected.scale;
-            d.rotation = selected.rotation;
-            // Adjust X/Y to keep visual position consistent
-            d.x = selected.x + (d.bbox.minX - selected.bbox.minX) * selected.scale;
-            d.y = selected.y + (d.bbox.minY - selected.bbox.minY) * selected.scale;
-            return d;
-        });
-
-        // Replace selected design with new designs
-        const originalIdx = this.designs.indexOf(selected);
-        this.designs.splice(originalIdx, 1, ...newDesigns);
-        this.selectedIndices.clear();
-        newDesigns.forEach(d => this.selectedIndices.add(this.designs.indexOf(d)));
-        this.syncInputs();
-        this.draw();
-    }
-
-    groupSelected() {
-        if (this.selectedIndices.size <= 1) return;
-
-        const selected = Array.from(this.selectedIndices).map(idx => this.designs[idx]);
-        const name = selected.map(d => d.name.split('.')[0]).slice(0, 2).join(' + ') + (selected.length > 2 ? '...' : '') + ' (Group)';
-
-        // Bake everyone's current transform into a single G-code block
-        // We'll use the canvas 0,0 as global origin for the baked lines
-        const bakedLines = [];
-        selected.forEach(design => {
-            const designW = design.bbox.width * design.scale;
-            const designH = design.bbox.height * design.scale;
-
-            const getTransformedCoords = (rawX, rawY) => {
-                let x = (rawX - design.bbox.minX) * design.scale;
-                let y = (rawY - design.bbox.minY) * design.scale;
-                const rad = (design.rotation * Math.PI) / 180;
-                const cx = designW / 2;
-                const cy = designH / 2;
-                const nx = (x - cx) * Math.cos(rad) - (y - cy) * Math.sin(rad) + cx;
-                const ny = (x - cx) * Math.sin(rad) + (y - cy) * Math.cos(rad) + cy;
-                return { x: design.x + nx, y: design.y + ny };
-            };
-
-            let curX = design.bbox.minX, curY = design.bbox.minY;
-            design.rawLines.forEach(line => {
-                const upLine = line.toUpperCase();
-                if (line.startsWith('; COLOR:')) {
-                    bakedLines.push(line);
-                    return;
-                }
-                const matchX = line.match(/X([-+]?[0-9]*\.?[0-9]+)/i);
-                const matchY = line.match(/Y([-+]?[0-9]*\.?[0-9]+)/i);
-
-                if (matchX || matchY) {
-                    if (matchX) curX = parseFloat(matchX[1]);
-                    if (matchY) curY = parseFloat(matchY[1]);
-                    const p = getTransformedCoords(curX, curY);
-                    let newLine = line;
-                    if (matchX) newLine = newLine.replace(/X[-+]?[0-9]*\.?[0-9]+/i, `X${p.x.toFixed(3)}`);
-                    else newLine += ` X${p.x.toFixed(3)}`;
-                    if (matchY) newLine = newLine.replace(/Y[-+]?[0-9]*\.?[0-9]+/i, `Y${p.y.toFixed(3)}`);
-                    else newLine += ` Y${p.y.toFixed(3)}`;
-                    bakedLines.push(newLine);
-                } else if (/^(G0|G1)(?:\s|$)/.test(upLine)) {
-                    bakedLines.push(line);
-                }
-            });
-        });
-
-        const newDesign = new Design(Date.now() + Math.random(), name, bakedLines);
-        // The new design already has its internal coordinates shifted to match its visual position,
-        // so we set x, y to its internal min and scale/rotation to identity.
-        newDesign.x = newDesign.bbox.minX;
-        newDesign.y = newDesign.bbox.minY;
-        newDesign.scale = 1.0;
-        newDesign.rotation = 0;
-
-        // Remove old designs (sort descending to keep indices valid during splice)
-        const sortedIndices = Array.from(this.selectedIndices).sort((a, b) => b - a);
-        sortedIndices.forEach(idx => this.designs.splice(idx, 1));
-
-        this.designs.push(newDesign);
-        this.selectedIndices.clear();
-        this.selectedIndices.add(this.designs.length - 1);
-        this.syncInputs();
-        this.draw();
-    }
-
-    syncInputs() {
-        const selected = this.getSelected();
-        const wEl = document.getElementById('designWidth');
-        const hEl = document.getElementById('designHeight');
-        const sEl = document.getElementById('designScale');
-        const svEl = document.getElementById('scaleVal');
-        const rEl = document.getElementById('designRotation');
-        const xEl = document.getElementById('valX');
-        const yEl = document.getElementById('valY');
-        const fEl = document.getElementById('fileName');
-
-        if (selected) {
-            const w = selected.bbox.width * selected.scale;
-            const h = selected.bbox.height * selected.scale;
-            if (wEl) wEl.value = Math.round(w);
-            if (hEl) hEl.value = Math.round(h);
-            if (sEl) sEl.value = selected.scale;
-            if (svEl) svEl.textContent = selected.scale.toFixed(1);
-            if (rEl) rEl.value = selected.rotation;
-            if (xEl) xEl.textContent = Math.round(selected.x);
-            if (yEl) yEl.textContent = Math.round(selected.y);
-            if (fEl) fEl.textContent = selected.name;
-
-            const colorLayers = document.getElementById('colorLayers');
-            const colorContainer = document.getElementById('colorContainer');
-            if (colorLayers && colorContainer) {
-                if (selected.colors && selected.colors.size > 0) {
-                    colorLayers.style.display = 'block';
-                    colorContainer.innerHTML = '';
-                    selected.colors.forEach(c => {
-                        const lbl = document.createElement('label');
-                        lbl.className = 'toggle';
-                        lbl.style.display = 'flex';
-                        lbl.style.alignItems = 'center';
-                        lbl.style.gap = '0.3rem';
-                        lbl.style.background = 'rgba(255,255,255,0.05)';
-                        lbl.style.padding = '4px 8px';
-                        lbl.style.borderRadius = '4px';
-
-                        const chk = document.createElement('input');
-                        chk.type = 'checkbox';
-                        chk.checked = selected.activeColors.has(c);
-                        chk.addEventListener('change', (e) => {
-                            if (e.target.checked) selected.activeColors.add(c);
-                            else selected.activeColors.delete(c);
-                            selected.invalidateOptimization();
-                            this.draw();
-                        });
-
-                        const swatch = document.createElement('span');
-                        swatch.style.width = '12px';
-                        swatch.style.height = '12px';
-                        swatch.style.borderRadius = '50%';
-                        swatch.style.background = c;
-                        swatch.style.display = 'inline-block';
-                        swatch.style.border = '1px solid rgba(255,255,255,0.2)';
-
-                        lbl.appendChild(chk);
-                        lbl.appendChild(swatch);
-                        colorContainer.appendChild(lbl);
-                    });
-                } else {
-                    colorLayers.style.display = 'none';
-                }
-            }
-
-        } else {
-            if (wEl) wEl.value = 0;
-            if (hEl) hEl.value = 0;
-            if (fEl) fEl.textContent = "No file selected";
-            const colorLayers = document.getElementById('colorLayers');
-            if (colorLayers) colorLayers.style.display = 'none';
-        }
-    }
-
-    updateFromWidth(newWidth) {
-        const selected = this.getSelected();
-        if (selected && selected.bbox.width > 0) {
-            selected.scale = newWidth / selected.bbox.width;
-            this.syncInputs();
-            this.draw();
-        }
-    }
-
-    updateFromHeight(newHeight) {
-        const selected = this.getSelected();
-        if (selected && selected.bbox.height > 0) {
-            selected.scale = newHeight / selected.bbox.height;
-            this.syncInputs();
-            this.draw();
-        }
-    }
-
-    draw() {
-        const { ctx, canvas } = this;
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-        const padding = 20;
-        const baseScale = Math.min(
-            (canvas.width - padding * 2) / this.canvasWidth,
-            (canvas.height - padding * 2) / this.canvasHeight
-        );
-        const finalScale = baseScale * this.viewZoom;
-
-        const viewOffsetX = (canvas.width - this.canvasWidth * finalScale) / 2 + this.viewPan.x;
-        const viewOffsetY = (canvas.height - this.canvasHeight * finalScale) / 2 + this.viewPan.y;
-
-        // Background
-        ctx.fillStyle = '#0f172a';
-        ctx.fillRect(viewOffsetX, viewOffsetY, this.canvasWidth * finalScale, this.canvasHeight * finalScale);
-
-        // Grid
-        ctx.strokeStyle = '#334155';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(viewOffsetX, viewOffsetY, this.canvasWidth * finalScale, this.canvasHeight * finalScale);
-
-        ctx.stroke();
-
-        // Axis Labels
-        ctx.fillStyle = '#94a3b8';
-        ctx.font = '10px Inter, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'top';
-
-        // X-axis labels
-        for (let x = 0; x <= this.canvasWidth; x += 50) {
-            const px = viewOffsetX + x * finalScale;
-            ctx.fillText(x.toString(), px, viewOffsetY + this.canvasHeight * finalScale + 4);
-        }
-
-        // Y-axis labels
-        ctx.textAlign = 'right';
-        ctx.textBaseline = 'middle';
-        for (let y = 0; y <= this.canvasHeight; y += 50) {
-            const py = viewOffsetY + (this.canvasHeight - y) * finalScale;
-            ctx.fillText(y.toString(), viewOffsetX - 6, py);
-        }
-
-        // Axis Titles
-        ctx.font = 'bold 10px Inter, sans-serif';
-        ctx.fillText('Y (mm)', viewOffsetX - 6, viewOffsetY - 10);
-        ctx.textAlign = 'center';
-        ctx.fillText('X (mm)', viewOffsetX + (this.canvasWidth * finalScale) / 2, viewOffsetY + this.canvasHeight * finalScale + 20);
-
-        const mmToPx = (mmX, mmY) => {
-            return {
-                x: viewOffsetX + mmX * finalScale,
-                y: viewOffsetY + (this.canvasHeight - mmY) * finalScale
-            };
-        };
-
-        // Visible mm rectangle for viewport culling (with margin)
-        const visMX0 = (-viewOffsetX / finalScale) - 5;
-        const visMX1 = ((canvas.width - viewOffsetX) / finalScale) + 5;
-        const visMY0 = this.canvasHeight - ((canvas.height - viewOffsetY) / finalScale) - 5;
-        const visMY1 = this.canvasHeight - (-viewOffsetY / finalScale) + 5;
-
-        // LOD: minimum screen distance (px) between consecutive draw calls
-        const lodMinPx = 1.2;
-        const lodMinMM = lodMinPx / finalScale;
-
-        this.designs.forEach((design, index) => {
-            const isSelected = this.selectedIndices.has(index);
-
-            // Fast bbox visibility cull
-            const dRight  = design.x + design.bbox.width  * design.scale;
-            const dTop    = design.y + design.bbox.height * design.scale;
-            if (dRight < visMX0 || design.x > visMX1 || dTop < visMY0 || design.y > visMY1) return;
-
-            ctx.save();
-
-            const designW = design.bbox.width * design.scale;
-            const designH = design.bbox.height * design.scale;
-            const rad = (design.rotation * Math.PI) / 180;
-            const cosRad = Math.cos(rad), sinRad = Math.sin(rad);
-            const dcx = designW / 2, dcy = designH / 2;
-            const mX = this.mirrorX, mY = this.mirrorY;
-
-            const getTransformedMM = (rawX, rawY) => {
-                let x = (rawX - design.bbox.minX) * design.scale;
-                let y = (rawY - design.bbox.minY) * design.scale;
-                if (mX) x = designW - x;
-                if (mY) y = designH - y;
-                const nx = (x - dcx) * cosRad - (y - dcy) * sinRad + dcx;
-                const ny = (x - dcx) * sinRad + (y - dcy) * cosRad + dcy;
-                return { x: design.x + nx, y: design.y + ny };
-            };
-
-            // Use typed-array geometry cache
-            const geo = design._buildGeometry();
-            const { xs, ys, cmds, colorIdx, palette } = geo;
-
-            ctx.lineWidth = 1;
-
-            let lastColorIdx = -1;
-            let lastDrawX = -Infinity, lastDrawY = -Infinity;
-
+    // grid + rulers
+    const minor = niceStep(9), major = niceStep(60);
+    if (S.showGrid) {
+        ctx.save();
+        ctx.beginPath(); ctx.rect(sx0, sy0, sw, sh); ctx.clip();
+        for (const [step, col] of [[minor, 'rgba(20,30,50,.06)'], [major, 'rgba(20,30,50,.14)']]) {
             ctx.beginPath();
-
-            for (let i = 0; i < xs.length; i++) {
-                const ci = colorIdx[i];
-
-                // Color change — stroke accumulated path and begin new one
-                if (ci !== lastColorIdx) {
-                    ctx.stroke();
-                    ctx.beginPath();
-                    const color = palette[ci] ?? '#f8fafc';
-                    const active = design.activeColors.has(color);
-                    ctx.strokeStyle = active ? color : (isSelected ? 'rgba(56,189,248,0.1)' : 'rgba(148,163,184,0.1)');
-                    if (isSelected) { ctx.shadowColor = color; ctx.shadowBlur = 2; }
-                    lastColorIdx = ci;
-                    lastDrawX = -Infinity; lastDrawY = -Infinity;
-                }
-
-                const cmd = cmds[i]; // 0=G0 moveTo, 1=G1 lineTo
-
-                // LOD: skip G1 points that are too close to the last drawn point
-                if (cmd === 1) {
-                    const dx = xs[i] - lastDrawX, dy = ys[i] - lastDrawY;
-                    if (dx * dx + dy * dy < lodMinMM * lodMinMM) continue;
-                }
-
-                const mm = getTransformedMM(xs[i], ys[i]);
-                const px = mmToPx(mm.x, mm.y);
-
-                if (cmd === 0) ctx.moveTo(px.x, px.y);
-                else           ctx.lineTo(px.x, px.y);
-
-                lastDrawX = xs[i]; lastDrawY = ys[i];
-            }
-            ctx.stroke();
-            ctx.shadowBlur = 0;
-
-            if (isSelected) {
-                const corners = [
-                    getTransformedMM(design.bbox.minX, design.bbox.minY),
-                    getTransformedMM(design.bbox.maxX, design.bbox.minY),
-                    getTransformedMM(design.bbox.minX, design.bbox.maxY),
-                    getTransformedMM(design.bbox.maxX, design.bbox.maxY)
-                ];
-                const mmXs = corners.map(c => c.x);
-                const mmYs = corners.map(c => c.y);
-                const bMin = mmToPx(Math.min(...mmXs), Math.min(...mmYs));
-                const bMax = mmToPx(Math.max(...mmXs), Math.max(...mmYs));
-                ctx.strokeStyle = 'rgba(56, 189, 248, 0.4)';
-                ctx.setLineDash([2, 5]);
-                ctx.strokeRect(bMin.x, bMax.y, bMax.x - bMin.x, bMin.y - bMax.y);
-                ctx.setLineDash([]);
-                if (this.selectedIndices.size === 1) {
-                    ctx.fillStyle = '#38bdf8';
-                    ctx.beginPath();
-                    ctx.arc(bMax.x, bMax.y, 6 / this.viewZoom + 2, 0, Math.PI * 2);
-                    ctx.fill();
-                }
-            }
-            ctx.restore();
-        });
-
-
-
-        // Origin crosshair
-        ctx.strokeStyle = '#f8fafc';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        const origin = mmToPx(0, 0);
-        ctx.moveTo(origin.x - 10, origin.y); ctx.lineTo(origin.x + 10, origin.y);
-        ctx.moveTo(origin.x, origin.y - 10); ctx.lineTo(origin.x, origin.y + 10);
-        ctx.stroke();
-
-        // Box selection UI
-        if (this.isBoxSelecting) {
-            ctx.strokeStyle = '#38bdf8';
-            ctx.setLineDash([5, 5]);
-            ctx.lineWidth = 1;
-            ctx.strokeRect(this.boxStart.x, this.boxStart.y, this.boxEnd.x - this.boxStart.x, this.boxEnd.y - this.boxStart.y);
-            ctx.fillStyle = 'rgba(56, 189, 248, 0.1)';
-            ctx.fillRect(this.boxStart.x, this.boxStart.y, this.boxEnd.x - this.boxStart.x, this.boxEnd.y - this.boxStart.y);
-            ctx.setLineDash([]);
+            for (let x = 0; x <= W; x += step) { const px = Math.round(view.ox + x * view.s) + .5; ctx.moveTo(px, sy0); ctx.lineTo(px, sy0 + sh); }
+            for (let y = 0; y <= H; y += step) { const py = Math.round(view.oy - y * view.s) + .5; ctx.moveTo(sx0, py); ctx.lineTo(sx0 + sw, py); }
+            ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.stroke();
         }
+        ctx.restore();
+    }
+    ctx.fillStyle = '#6b7280'; ctx.font = '10px ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    for (let x = 0; x <= W + 1e-6; x += major) ctx.fillText(String(x), view.ox + x * view.s, sy0 + sh + 6);
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    for (let y = 0; y <= H + 1e-6; y += major) ctx.fillText(String(y), sx0 - 6, view.oy - y * view.s);
+
+    // designs
+    const layerMap = new Map(state.layers.map(l => [l.color, l]));
+    for (const d of state.designs) drawDesign(d, layerMap);
+
+    // weed border / registration marks / travel (from job preview)
+    const job = totalPoints() < 80000 ? getJob() : jobCache;
+    if (job) {
+        const mt = job.transform;
+        const trace = (p) => {
+            const a = p.pts;
+            for (let k = 0; k < a.length; k += 2) {
+                const [x, y] = mt.from(a[k], a[k + 1]);
+                const [px, py] = w2s(x, y);
+                k === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+            }
+        };
+        if (job.extras.length) {
+            ctx.beginPath(); job.extras.forEach(trace);
+            ctx.strokeStyle = MARK; ctx.lineWidth = 1.2; ctx.setLineDash([5, 3]); ctx.stroke(); ctx.setLineDash([]);
+        }
+        if (S.showTravel) drawTravel(job);
+    }
+
+    // machine origin marker
+    const mt = machineTransform(jobOpts());
+    const [hx, hy] = mt.from(0, 0);
+    const [hpx, hpy] = w2s(hx, hy);
+    ctx.strokeStyle = ACCENT; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(hpx, hpy, 5, 0, Math.PI * 2); ctx.moveTo(hpx - 9, hpy); ctx.lineTo(hpx + 9, hpy); ctx.moveTo(hpx, hpy - 9); ctx.lineTo(hpx, hpy + 9); ctx.stroke();
+
+    // selection
+    const sel = selected();
+    for (const d of sel) {
+        const b = d.bounds();
+        const [x0, y0] = w2s(b.minX, b.maxY), [x1, y1] = w2s(b.maxX, b.minY);
+        ctx.strokeStyle = ACCENT; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
+        ctx.strokeRect(Math.round(x0) + .5, Math.round(y0) + .5, Math.round(x1 - x0), Math.round(y1 - y0));
+        ctx.setLineDash([]);
+    }
+    if (sel.length === 1) {
+        for (const [px, py] of handlePoints(sel[0])) {
+            ctx.fillStyle = '#fff'; ctx.strokeStyle = ACCENT; ctx.lineWidth = 1.5;
+            ctx.fillRect(px - 4.5, py - 4.5, 9, 9); ctx.strokeRect(px - 4.5, py - 4.5, 9, 9);
+        }
+        const d = sel[0], b = d.bounds();
+        const [lx, ly] = w2s(b.minX, b.maxY);
+        const label = `${fmt(d.W)} × ${fmt(d.H)} mm`;
+        ctx.font = '11px ui-sans-serif, system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+        const tw = ctx.measureText(label).width;
+        ctx.fillStyle = ACCENT; roundRect(lx, ly - 22, tw + 12, 17, 4); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.fillText(label, lx + 6, ly - 7);
+    }
+
+    // marquee
+    if (drag && drag.type === 'marquee') {
+        const { x0, y0, x1, y1 } = drag;
+        ctx.fillStyle = 'rgba(255,106,61,.08)'; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+        ctx.strokeStyle = ACCENT; ctx.lineWidth = 1; ctx.setLineDash([4, 3]); ctx.strokeRect(x0 + .5, y0 + .5, x1 - x0, y1 - y0); ctx.setLineDash([]);
     }
 }
 
-// UI Setup
-document.addEventListener('DOMContentLoaded', () => {
-    const serial = new SerialManager();
-    const canvas = document.getElementById('previewCanvas');
-    const gcode = new GCodeHandler(canvas);
-    let isJobRunning = false;
+function roundRect(x, y, w, h, r) {
+    ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
 
-    // Resize canvas
-    const resizeCanvas = () => {
-        canvas.width = canvas.parentElement.clientWidth;
-        canvas.height = canvas.parentElement.clientHeight;
-        gcode.draw();
-    };
-    window.addEventListener('resize', resizeCanvas);
-    resizeCanvas();
+function drawDesign(d, layerMap) {
+    const b = d.bounds();
+    const [bx0, by0] = w2s(b.minX, b.maxY), [bx1, by1] = w2s(b.maxX, b.minY);
+    if (bx1 < -20 || by1 < -20 || bx0 > view.w + 20 || by0 > view.h + 20) return;
+    const m = d.matrix(), s = view.s, dpr = view.dpr;
+    const M = [s * m[0], -s * m[1], s * m[2], -s * m[3], view.ox + s * m[4], view.oy - s * m[5]];
+    const pxPerUnit = Math.sqrt(Math.abs(M[0] * M[3] - M[1] * M[2])) || 1;
+    const lod = 0.5 / pxPerUnit, lod2 = lod * lod;
+    const paths = d.geom.paths;
 
-    const logEl = document.getElementById('terminalLog');
-    serial.onLog = (msg, type, bytes) => {
-        const div = document.createElement('div');
-        div.className = `log-line ${type}`;
-
-        const mode = document.getElementById('terminalMode').value;
-        let displayMsg = msg;
-
-        if (mode === 'hex' && bytes) {
-            displayMsg = Array.from(bytes).map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+    for (const [color, idxs] of d.geom.groups) {
+        const layer = layerMap.get(color);
+        const on = !layer || layer.enabled;
+        ctx.beginPath();
+        ctx.setTransform(M[0] * dpr, M[1] * dpr, M[2] * dpr, M[3] * dpr, M[4] * dpr, M[5] * dpr);
+        for (const i of idxs) {
+            const a = paths[i].pts, n = a.length;
+            let lx = a[0], ly = a[1];
+            ctx.moveTo(lx, ly);
+            for (let k = 2; k < n; k += 2) {
+                const x = a[k], y = a[k + 1];
+                if (k < n - 2 && (x - lx) * (x - lx) + (y - ly) * (y - ly) < lod2) continue;
+                ctx.lineTo(x, y); lx = x; ly = y;
+            }
+            if (paths[i].closed) ctx.closePath();
         }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (!on) {
+            ctx.strokeStyle = 'rgba(30,40,60,.16)'; ctx.lineWidth = 1; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
+            continue;
+        }
+        const light = luminance(color) > 0.8;
+        if (d.penWidth > 0) {
+            // pen-plotter fill: show the real ink width when the fill preview is on
+            ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+            ctx.strokeStyle = color; ctx.lineWidth = S.showFill ? Math.max(1, d.penWidth * view.s) : 1;
+            ctx.stroke();
+            ctx.lineCap = 'butt'; ctx.lineJoin = 'miter';
+            continue;
+        }
+        if (S.showFill) { ctx.fillStyle = color; ctx.fill('evenodd'); }
+        if (light) { ctx.strokeStyle = 'rgba(40,45,55,.55)'; ctx.lineWidth = 2.4; ctx.stroke(); }
+        ctx.strokeStyle = color; ctx.lineWidth = S.showFill ? 1 : 1.4; ctx.stroke();
+    }
+}
 
-        div.textContent = `[${type}] ${displayMsg}`;
-        logEl.appendChild(div);
-        logEl.scrollTop = logEl.scrollHeight;
-    };
+function drawTravel(job) {
+    const mt = job.transform;
+    const seqs = S.cutMode === 'all' ? [[...job.layers.flatMap(l => l.paths), ...job.extras]] : job.layers.map(l => [...l.paths, ...job.extras]);
+    ctx.save();
+    ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(255,106,61,.75)'; ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    let dots = [];
+    for (const seq of seqs) {
+        let [px, py] = w2s(...mt.from(0, 0));
+        for (const p of seq) {
+            const [sx, sy] = w2s(...mt.from(p.pts[0], p.pts[1]));
+            ctx.moveTo(px, py); ctx.lineTo(sx, sy);
+            if (dots.length < 3000) dots.push(sx, sy);
+            [px, py] = w2s(...mt.from(p.pts[p.pts.length - 2], p.pts[p.pts.length - 1]));
+        }
+    }
+    ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = ACCENT;
+    for (let k = 0; k < dots.length; k += 2) { ctx.beginPath(); ctx.arc(dots[k], dots[k + 1], 2.2, 0, Math.PI * 2); ctx.fill(); }
+    ctx.restore();
+}
 
-    // Connection
-    document.getElementById('connectBtn').addEventListener('click', async () => {
-        const btn = document.getElementById('connectBtn');
-        const badge = document.getElementById('serialStatus');
+function handlePoints(d) {
+    const b = d.bounds();
+    return [[b.minX, b.minY], [b.maxX, b.minY], [b.maxX, b.maxY], [b.minX, b.maxY]].map(([x, y]) => w2s(x, y));
+}
 
-        const baud = parseInt(document.getElementById('baudRate').value);
-        const flow = document.getElementById('flowControl').value;
-        const ending = document.getElementById('lineEnding').value.replace('\\r', '\r').replace('\n', '\n');
+// ═══ Pointer interaction ═════════════════════════════════════════════════════
+let drag = null, spaceDown = false;
 
-        btn.disabled = true;
-        btn.textContent = 'Connecting...';
+function hitDesign(px, py) {
+    const [wx, wy] = s2w(px, py), tol = 4 / view.s;
+    for (let i = state.designs.length - 1; i >= 0; i--) {
+        const b = state.designs[i].bounds();
+        if (wx >= b.minX - tol && wx <= b.maxX + tol && wy >= b.minY - tol && wy <= b.maxY + tol) return state.designs[i];
+    }
+    return null;
+}
 
-        serial.lineEnding = ending;
-        const success = await serial.connect(baud, flow);
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('pointerdown', (e) => {
+    const r = canvas.getBoundingClientRect();
+    const px = e.clientX - r.left, py = e.clientY - r.top;
+    canvas.setPointerCapture(e.pointerId);
+    if (e.button === 1 || e.button === 2 || spaceDown) {
+        drag = { type: 'pan', lx: px, ly: py };
+        canvas.style.cursor = 'grabbing';
+        return;
+    }
+    if (e.button !== 0) return;
+    const sel = selected();
+    if (sel.length === 1) {
+        const hs = handlePoints(sel[0]);
+        const hi = hs.findIndex(([hx, hy]) => Math.abs(hx - px) < 8 && Math.abs(hy - py) < 8);
+        if (hi >= 0) {
+            const d = sel[0], b = d.bounds();
+            const corners = [[b.minX, b.minY], [b.maxX, b.minY], [b.maxX, b.maxY], [b.minX, b.maxY]];
+            drag = { type: 'scale', d, before: snapshot(), handle: corners[hi], anchor: corners[(hi + 2) % 4], anchorIdx: (hi + 2) % 4, sx0: d.sx, sy0: d.sy };
+            return;
+        }
+    }
+    const hit = hitDesign(px, py);
+    if (hit) {
+        if (e.shiftKey || e.ctrlKey || e.metaKey) {
+            state.sel.has(hit.id) ? state.sel.delete(hit.id) : state.sel.add(hit.id);
+        } else if (!state.sel.has(hit.id)) {
+            state.sel = new Set([hit.id]);
+        }
+        const [wx, wy] = s2w(px, py);
+        drag = { type: 'move', lx: wx, ly: wy, before: snapshot(), moved: false };
+        renderObjects(); syncArrange(); requestDraw();
+        return;
+    }
+    if (!(e.shiftKey || e.ctrlKey || e.metaKey)) state.sel.clear();
+    drag = { type: 'marquee', x0: px, y0: py, x1: px, y1: py, sx: px, sy: py };
+    renderObjects(); syncArrange(); requestDraw();
+});
 
-        if (success) {
-            badge.textContent = 'Connected';
-            badge.className = 'status-badge connected';
-            btn.textContent = 'Disconnect';
-            btn.disabled = false;
-            document.querySelectorAll('.job-controls button').forEach(b => b.disabled = false);
+canvas.addEventListener('pointermove', (e) => {
+    const r = canvas.getBoundingClientRect();
+    const px = e.clientX - r.left, py = e.clientY - r.top;
+    const [wx, wy] = s2w(px, py);
+    $('cursorPos').textContent = `X ${fmt(wx)}  Y ${fmt(wy)} mm`;
+    if (!drag) {
+        let cur = spaceDown ? 'grab' : 'default';
+        const sel = selected();
+        if (sel.length === 1) {
+            const hi = handlePoints(sel[0]).findIndex(([hx, hy]) => Math.abs(hx - px) < 8 && Math.abs(hy - py) < 8);
+            if (hi >= 0) cur = hi % 2 === 0 ? 'nesw-resize' : 'nwse-resize';
+        }
+        if (cur === 'default' && hitDesign(px, py)) cur = 'move';
+        canvas.style.cursor = cur;
+        return;
+    }
+    if (drag.type === 'pan') {
+        view.ox += px - drag.lx; view.oy += py - drag.ly; drag.lx = px; drag.ly = py; requestDraw();
+    } else if (drag.type === 'move') {
+        let dx = wx - drag.lx, dy = wy - drag.ly;
+        if (dx || dy) {
+            selected().forEach(d => d.moveBy(dx, dy));
+            drag.lx = wx; drag.ly = wy; drag.moved = true;
+            invalidateJob(); syncArrange(); requestDraw();
+        }
+    } else if (drag.type === 'scale') {
+        const { d, anchor: A, handle: Hd } = drag;
+        const vx = Hd[0] - A[0], vy = Hd[1] - A[1];
+        const lock = $('lockAspect').classList.contains('on') || (d.rot % 360) !== 0 || e.shiftKey;
+        if (lock) {
+            const k = Math.max(0.01, ((wx - A[0]) * vx + (wy - A[1]) * vy) / (vx * vx + vy * vy));
+            d.sx = drag.sx0 * k; d.sy = drag.sy0 * k;
         } else {
-            btn.textContent = 'Connect Cutter';
-            btn.disabled = false;
+            const kx = Math.max(0.01, Math.abs(vx) > 1e-9 ? (wx - A[0]) / vx : 1);
+            const ky = Math.max(0.01, Math.abs(vy) > 1e-9 ? (wy - A[1]) / vy : 1);
+            d.sx = drag.sx0 * kx; d.sy = drag.sy0 * ky;
         }
-    });
-
-    // Signal Toggles
-    ['dtrToggle', 'rtsToggle'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) {
-            el.addEventListener('change', () => {
-                const signals = {
-                    dataTerminalReady: document.getElementById('dtrToggle').checked,
-                    requestToSend: document.getElementById('rtsToggle').checked
-                };
-                serial.setSignals(signals);
-            });
-        }
-    });
-
-    // Design Settings
-    ['canvasWidth', 'canvasHeight'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) {
-            el.addEventListener('input', (e) => {
-                gcode[id] = parseFloat(e.target.value) || 300;
-                gcode.draw();
-            });
-        }
-    });
-
-    document.getElementById('designScale').addEventListener('input', (e) => {
-        const selected = gcode.getSelected();
-        if (selected) {
-            selected.scale = parseFloat(e.target.value);
-            document.getElementById('scaleVal').textContent = selected.scale.toFixed(1);
-            gcode.syncInputs();
-            gcode.draw();
-        }
-    });
-
-    document.getElementById('designRotation').addEventListener('input', (e) => {
-        const selected = gcode.getSelected();
-        if (selected) {
-            selected.rotation = parseFloat(e.target.value) || 0;
-            gcode.draw();
-        }
-    });
-
-    document.getElementById('designWidth').addEventListener('change', (e) => {
-        gcode.updateFromWidth(parseFloat(e.target.value) || 0);
-    });
-
-    document.getElementById('designHeight').addEventListener('change', (e) => {
-        gcode.updateFromHeight(parseFloat(e.target.value) || 0);
-    });
-
-    ['mirrorX', 'mirrorY', 'optimizePath', 'serialThrottle'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) {
-            el.addEventListener('change', (e) => {
-                if (id === 'optimizePath') {
-                    // Reset optimized paths when toggle changes
-                    gcode.designs.forEach(d => d._optimizedLines = null);
-                } else if (id === 'serialThrottle') {
-                    document.getElementById('throttleConfig').style.display = e.target.checked ? 'flex' : 'none';
-                } else {
-                    gcode[id] = e.target.checked;
-                }
-                gcode.draw();
-            });
-        }
-    });
-
-    // Mouse Interaction
-    canvas.addEventListener('mousedown', (e) => {
-        const rect = canvas.getBoundingClientRect();
-        const mouseX = e.clientX - rect.left;
-        const mouseY = e.clientY - rect.top;
-
-        gcode.lastMousePos = { x: mouseX, y: mouseY };
-
-        if (e.button === 1) { // Middle click pan
-            gcode.isPanning = true;
-            canvas.style.cursor = 'grabbing';
-            e.preventDefault();
-            return;
-        }
-
-        const padding = 20;
-        const baseScale = Math.min((canvas.width - padding * 2) / gcode.canvasWidth, (canvas.height - padding * 2) / gcode.canvasHeight);
-        const finalScale = baseScale * gcode.viewZoom;
-        const viewOffsetX = (canvas.width - gcode.canvasWidth * finalScale) / 2 + gcode.viewPan.x;
-        const viewOffsetY = (canvas.height - gcode.canvasHeight * finalScale) / 2 + gcode.viewPan.y;
-
-        const mmToPx = (mmX, mmY) => ({
-            x: viewOffsetX + mmX * finalScale,
-            y: viewOffsetY + (gcode.canvasHeight - mmY) * finalScale
-        });
-
-        // Loop backwards through designs to select top-most
-        let hitFound = false;
-
-        // Only check resize handle if exactly one design is selected
-        if (gcode.selectedIndices.size === 1) {
-            const d = gcode.getSelected();
-            const bMaxX = viewOffsetX + (d.x + d.bbox.width * d.scale) * finalScale;
-            const bMaxY = viewOffsetY + (gcode.canvasHeight - (d.y + d.bbox.height * d.scale)) * finalScale;
-            const dist = Math.hypot(mouseX - bMaxX, mouseY - bMaxY);
-            if (dist < 15) {
-                gcode.isResizing = true;
-                hitFound = true;
-            }
-        }
-
-        if (!hitFound) {
-            for (let i = gcode.designs.length - 1; i >= 0; i--) {
-                const d = gcode.designs[i];
-                const bMin = mmToPx(d.x, d.y);
-                const bMax = mmToPx(d.x + d.bbox.width * d.scale, d.y + d.bbox.height * d.scale);
-                if (mouseX >= bMin.x && mouseX <= bMax.x && mouseY >= bMax.y && mouseY <= bMin.y) {
-                    if (e.shiftKey) {
-                        if (gcode.selectedIndices.has(i)) gcode.selectedIndices.delete(i);
-                        else gcode.selectedIndices.add(i);
-                    } else {
-                        if (!gcode.selectedIndices.has(i)) {
-                            gcode.selectedIndices.clear();
-                            gcode.selectedIndices.add(i);
-                        }
-                    }
-                    gcode.isDragging = true;
-                    gcode.syncInputs();
-                    gcode.draw();
-                    hitFound = true;
-                    break;
-                }
-            }
-        }
-
-        if (!hitFound) {
-            if (!e.shiftKey) gcode.selectedIndices.clear();
-            gcode.isBoxSelecting = true;
-            gcode.boxStart = { x: mouseX, y: mouseY };
-            gcode.boxEnd = { x: mouseX, y: mouseY };
-            gcode.syncInputs();
-            gcode.draw();
-        }
-    });
-
-    window.addEventListener('mousemove', (e) => {
-        const rect = canvas.getBoundingClientRect();
-        const mouseX = e.clientX - rect.left;
-        const mouseY = e.clientY - rect.top;
-
-        if (gcode.isPanning) {
-            const dx = mouseX - gcode.lastMousePos.x;
-            const dy = mouseY - gcode.lastMousePos.y;
-            gcode.viewPan.x += dx;
-            gcode.viewPan.y += dy;
-            gcode.lastMousePos = { x: mouseX, y: mouseY };
-            gcode.draw();
-            return;
-        }
-
-        if (gcode.isBoxSelecting) {
-            gcode.boxEnd = { x: mouseX, y: mouseY };
-            gcode.draw();
-            return;
-        }
-
-        if (!gcode.isDragging && !gcode.isResizing) {
-            // Update cursor based on hover
-            const padding = 20;
-            const baseScale = Math.min((canvas.width - padding * 2) / gcode.canvasWidth, (canvas.height - padding * 2) / gcode.canvasHeight);
-            const finalScale = baseScale * gcode.viewZoom;
-            const viewOffsetX = (canvas.width - gcode.canvasWidth * finalScale) / 2 + gcode.viewPan.x;
-            const viewOffsetY = (canvas.height - gcode.canvasHeight * finalScale) / 2 + gcode.viewPan.y;
-
-            let cursor = 'crosshair';
-            if (gcode.selectedIndices.size === 1) {
-                const selected = gcode.getSelected();
-                const bMaxX = viewOffsetX + (selected.x + selected.bbox.width * selected.scale) * finalScale;
-                const bMaxY = viewOffsetY + (gcode.canvasHeight - (selected.y + selected.bbox.height * selected.scale)) * finalScale;
-                const dist = Math.hypot(mouseX - bMaxX, mouseY - bMaxY);
-                if (dist < 15) cursor = 'nwse-resize';
-            }
-            canvas.style.cursor = cursor;
-            return;
-        }
-
-        const dx = mouseX - gcode.lastMousePos.x;
-        const dy = mouseY - gcode.lastMousePos.y;
-
-        const padding = 20;
-        const baseScale = Math.min((canvas.width - padding * 2) / gcode.canvasWidth, (canvas.height - padding * 2) / gcode.canvasHeight);
-        const finalScale = baseScale * gcode.viewZoom;
-
-        if (gcode.isResizing) {
-            const selected = gcode.getSelected();
-            if (selected) {
-                const currentWidth = selected.bbox.width * selected.scale;
-                const dw = dx / finalScale;
-                gcode.updateFromWidth(Math.max(1, currentWidth + dw));
-            }
-        } else if (gcode.isDragging) {
-            gcode.selectedIndices.forEach(idx => {
-                const d = gcode.designs[idx];
-                d.x += dx / finalScale;
-                d.y -= dy / finalScale;
-            });
-            gcode.syncInputs();
-        }
-
-        gcode.lastMousePos = { x: mouseX, y: mouseY };
-        gcode.draw();
-    });
-
-    window.addEventListener('mouseup', () => {
-        if (gcode.isBoxSelecting) {
-            const x1 = Math.min(gcode.boxStart.x, gcode.boxEnd.x);
-            const y1 = Math.min(gcode.boxStart.y, gcode.boxEnd.y);
-            const x2 = Math.max(gcode.boxStart.x, gcode.boxEnd.x);
-            const y2 = Math.max(gcode.boxStart.y, gcode.boxEnd.y);
-
-            const padding = 20;
-            const baseScale = Math.min((canvas.width - padding * 2) / gcode.canvasWidth, (canvas.height - padding * 2) / gcode.canvasHeight);
-            const finalScale = baseScale * gcode.viewZoom;
-            const viewOffsetX = (canvas.width - gcode.canvasWidth * finalScale) / 2 + gcode.viewPan.x;
-            const viewOffsetY = (canvas.height - gcode.canvasHeight * finalScale) / 2 + gcode.viewPan.y;
-
-            const mmToPx = (mmX, mmY) => ({
-                x: viewOffsetX + mmX * finalScale,
-                y: viewOffsetY + (gcode.canvasHeight - mmY) * finalScale
-            });
-
-            gcode.designs.forEach((d, i) => {
-                const bMin = mmToPx(d.x, d.y);
-                const bMax = mmToPx(d.x + d.bbox.width * d.scale, d.y + d.bbox.height * d.scale);
-                // In canvas pixels: y1 is top, y2 is bottom, bMax.y is design top, bMin.y is design bottom
-                const dTop = bMax.y, dBottom = bMin.y, dLeft = bMin.x, dRight = bMax.x;
-
-                // Intersection check
-                const intersects = !(dLeft > x2 || dRight < x1 || dTop > y2 || dBottom < y1);
-                if (intersects) {
-                    gcode.selectedIndices.add(i);
-                }
-            });
-            gcode.isBoxSelecting = false;
-            gcode.syncInputs();
-            gcode.draw();
-        }
-        gcode.isDragging = false;
-        gcode.isResizing = false;
-        gcode.isPanning = false;
-        canvas.style.cursor = 'crosshair';
-    });
-
-    canvas.addEventListener('wheel', (e) => {
-        e.preventDefault();
-        const rect = canvas.getBoundingClientRect();
-        const mouseX = e.clientX - rect.left;
-        const mouseY = e.clientY - rect.top;
-
-        const zoomSpeed = 0.001;
-        const lastZoom = gcode.viewZoom;
-        gcode.viewZoom *= (1 - e.deltaY * zoomSpeed);
-        gcode.viewZoom = Math.min(Math.max(0.1, gcode.viewZoom), 20);
-
-        // Adjust pan to zoom towards mouse
-        const zoomRatio = gcode.viewZoom / lastZoom;
-        gcode.viewPan.x = mouseX - (mouseX - gcode.viewPan.x) * zoomRatio;
-        gcode.viewPan.y = mouseY - (mouseY - gcode.viewPan.y) * zoomRatio;
-
-        gcode.draw();
-    }, { passive: false });
-
-    // Deletion
-    const deleteSelected = () => gcode.deleteSelected();
-    document.getElementById('deleteBtn').addEventListener('click', deleteSelected);
-    document.getElementById('groupBtn').addEventListener('click', () => {
-        gcode.groupSelected();
-    });
-    document.getElementById('ungroupBtn').addEventListener('click', () => {
-        gcode.ungroupSelected();
-    });
-    window.addEventListener('keydown', (e) => {
-        if (e.key === 'Delete' || e.key === 'Backspace') {
-            if (document.activeElement.tagName !== 'INPUT') {
-                deleteSelected();
-            }
-        }
-    });
-
-    // File Handling
-    const dropZone = document.getElementById('dropZone');
-    const canvasContainer = document.getElementById('canvasContainer');
-    const fileInput = document.getElementById('fileInput');
-
-    document.getElementById('fileSelectBtn').addEventListener('click', () => fileInput.click());
-
-    const handleFiles = (files) => {
-        Array.from(files).forEach(file => {
-            const isSVG = file.name.toLowerCase().endsWith('.svg');
-
-            if (isSVG) {
-                // SVG parsing via self-contained Web Worker (no DOM APIs needed)
-                const loadId = `loading-${Date.now()}`;
-                const loadDiv = document.createElement('div');
-                loadDiv.id = loadId;
-                loadDiv.className = 'loading-entry';
-                loadDiv.innerHTML = `<span>⏳ Parsing <b>${file.name}</b>…</span><progress id="${loadId}-bar" value="0" max="100" style="width:100%;margin-top:4px;"></progress>`;
-                const fileInfo = document.getElementById('fileInfo');
-                fileInfo.hidden = false;
-                fileInfo.appendChild(loadDiv);
-
-                const reader = new FileReader();
-                reader.onload = (e) => {
-                    const worker = new Worker('./svg-worker.js');
-                    let accumLines = [];
-
-                    worker.onmessage = (msg) => {
-                        const { type } = msg.data;
-                        if (type === 'batch') {
-                            accumLines.push(...msg.data.lines);
-                            const bar = document.getElementById(`${loadId}-bar`);
-                            if (bar) bar.value = Math.round(msg.data.received / msg.data.total * 100);
-                        } else if (type === 'done') {
-                            worker.terminate();
-                            document.getElementById(loadId)?.remove();
-                            gcode.addDesign(file.name, accumLines);
-                        } else if (type === 'error') {
-                            worker.terminate();
-                            document.getElementById(loadId)?.remove();
-                            if (serial.onLog) serial.onLog(`SVG parse error: ${msg.data.error}`, 'error');
-                        }
-                    };
-                    worker.onerror = (err) => {
-                        worker.terminate();
-                        document.getElementById(loadId)?.remove();
-                        if (serial.onLog) serial.onLog(`Worker error: ${err.message}`, 'error');
-                    };
-                    worker.postMessage({ svgText: e.target.result });
-                };
-                reader.readAsText(file);
-
-            } else {
-                // G-code / plain text: read synchronously (files are small)
-                const reader = new FileReader();
-                reader.onload = (e) => {
-                    const lines = e.target.result.split('\n')
-                        .map(l => l.trim())
-                        .filter(l => l.length > 0 && !l.startsWith(';'));
-                    gcode.addDesign(file.name, lines);
-                    document.getElementById('fileInfo').hidden = false;
-                };
-                reader.readAsText(file);
-            }
-        });
-    };
-
-
-    fileInput.addEventListener('change', (e) => handleFiles(e.target.files));
-
-    window.addEventListener('dragover', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        dropZone.classList.add('active');
-    });
-
-    window.addEventListener('dragleave', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        // Only remove active class if we're actually leaving the container
-        if (e.relatedTarget === null || !canvasContainer.contains(e.relatedTarget)) {
-            dropZone.classList.remove('active');
-        }
-    });
-
-    window.addEventListener('drop', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        dropZone.classList.remove('active');
-        if (e.dataTransfer && e.dataTransfer.files.length > 0) {
-            handleFiles(e.dataTransfer.files);
-        }
-    });
-
-
-    // Controls
-    // Progress bar setup
-    const progressContainer = document.getElementById('progressContainer');
-    const progressBar = document.getElementById('progressBar');
-    const progressText = document.getElementById('progressText');
-
-    serial.onProgress = (sent, total) => {
-        if (progressContainer && progressBar && progressText) {
-            const pct = Math.round((sent / total) * 100);
-            progressBar.style.width = pct + '%';
-            progressText.textContent = `Sending: ${pct}% (${(sent / 1024).toFixed(1)}KB / ${(total / 1024).toFixed(1)}KB)`;
-        }
-    };
-
-    const showProgress = (show) => {
-        if (progressContainer) progressContainer.style.display = show ? 'block' : 'none';
-        if (progressBar) progressBar.style.width = '0%';
-        if (progressText) progressText.textContent = '';
-    };
-
-    /**
-     * Generator: yields HPGL command chunks for all designs.
-     * Never builds the full payload string in memory.
-     */
-    function* buildHPGLPayload(designs, rotate90, mirrorX, mirrorY) {
-        yield 'IN;\nPU;\nSP1;\n';
-        let initialPos = null;
-        let lastMachineX = null;
-        let lastMachineY = null;
-        let curX = 0, curY = 0, lastG = 'G0';
-
-        for (const design of designs) {
-            const designW = design.bbox.width * design.scale;
-            const designH = design.bbox.height * design.scale;
-            const rad = (design.rotation * Math.PI) / 180;
-            const cosR = Math.cos(rad), sinR = Math.sin(rad);
-            const cx = designW / 2, cy = designH / 2;
-
-            const getTC = (rawX, rawY) => {
-                let x = (rawX - design.bbox.minX) * design.scale;
-                let y = (rawY - design.bbox.minY) * design.scale;
-                if (mirrorX) x = designW - x;
-                if (mirrorY) y = designH - y;
-                const nx = (x - cx) * cosR - (y - cy) * sinR + cx;
-                const ny = (x - cx) * sinR + (y - cy) * cosR + cy;
-                let fx = design.x + nx, fy = design.y + ny;
-                return rotate90 ? { x: fy, y: gcode.canvasWidth - fx } : { x: fx, y: fy };
-            };
-
-            for (const line of design.lines) {
-                const upLine = line.trim().toUpperCase();
-                const gMatch = upLine.match(/^(G[0-3])(?:\s|$)/);
-                if (gMatch) lastG = gMatch[1];
-                const hasX = /X([-+]?[0-9]*\.?[0-9]+)/i.test(line);
-                const hasY = /Y([-+]?[0-9]*\.?[0-9]+)/i.test(line);
-                const isMove = /^(G[0-3])(?:\s|$)/.test(upLine);
-                if (isMove || hasX || hasY) {
-                    const matchX = line.match(/X([-+]?[0-9]*\.?[0-9]+)/i);
-                    const matchY = line.match(/Y([-+]?[0-9]*\.?[0-9]+)/i);
-                    if (matchX) curX = parseFloat(matchX[1]);
-                    if (matchY) curY = parseFloat(matchY[1]);
-                    const p = getTC(curX, curY);
-                    const hX = Math.round(p.x * 40);
-                    const hY = Math.round(p.y * 40);
-                    const isFirst = initialPos === null;
-                    if (isFirst) initialPos = { x: hX, y: hY };
-                    if (hX === lastMachineX && hY === lastMachineY) continue;
-                    const cmd = (isFirst || lastG === 'G0') ? 'PU' : 'PD';
-                    yield `${cmd}${hX},${hY};\n`;
-                    lastMachineX = hX; lastMachineY = hY;
-                }
-            }
-        }
-
-        if (initialPos !== null) yield `PU;\nPU${initialPos.x},${initialPos.y};\n`;
-        else yield 'PU;\nPU0,0;\n';
+        const b = d.bounds();
+        const c = [[b.minX, b.minY], [b.maxX, b.minY], [b.maxX, b.maxY], [b.minX, b.maxY]][drag.anchorIdx];
+        d.moveBy(A[0] - c[0], A[1] - c[1]);
+        invalidateJob(); syncArrange(); requestDraw();
+    } else if (drag.type === 'marquee') {
+        drag.x0 = Math.min(drag.sx, px); drag.x1 = Math.max(drag.sx, px);
+        drag.y0 = Math.min(drag.sy, py); drag.y1 = Math.max(drag.sy, py);
+        requestDraw();
     }
+});
 
-    /**
-     * Generator: yields G-code line chunks for all designs.
-     */
-    function* buildGCodePayload(designs, rotate90, mirrorX, mirrorY) {
-        let startPos = null;
-        const YIELD_EVERY = 500; // yield a chunk every N lines
-        let buf = [];
-        const flush = function*() { if (buf.length) { yield buf.join('\r\n') + '\r\n'; buf = []; } };
-
-        for (const design of designs) {
-            const designW = design.bbox.width * design.scale;
-            const designH = design.bbox.height * design.scale;
-            const rad = (design.rotation * Math.PI) / 180;
-            const cosR = Math.cos(rad), sinR = Math.sin(rad);
-            const cx2 = designW / 2, cy2 = designH / 2;
-
-            const getTC = (rawX, rawY) => {
-                let x = (rawX - design.bbox.minX) * design.scale;
-                let y = (rawY - design.bbox.minY) * design.scale;
-                if (mirrorX) x = designW - x;
-                if (mirrorY) y = designH - y;
-                const nx = (x - cx2) * cosR - (y - cy2) * sinR + cx2;
-                const ny = (x - cx2) * sinR + (y - cy2) * cosR + cy2;
-                let fx = design.x + nx, fy = design.y + ny;
-                return rotate90 ? { x: fy, y: gcode.canvasWidth - fx } : { x: fx, y: fy };
-            };
-
-            let curX = design.bbox.minX, curY = design.bbox.minY;
-
-            for (const line of design.lines) {
-                const upLine = line.toUpperCase();
-                const matchX = line.match(/X([-+]?[0-9]*\.?[0-9]+)/i);
-                const matchY = line.match(/Y([-+]?[0-9]*\.?[0-9]+)/i);
-                const matchI = line.match(/I([-+]?[0-9]*\.?[0-9]+)/i);
-                const matchJ = line.match(/J([-+]?[0-9]*\.?[0-9]+)/i);
-
-                if (matchX || matchY) {
-                    if (matchX) curX = parseFloat(matchX[1]);
-                    if (matchY) curY = parseFloat(matchY[1]);
-                    const p = getTC(curX, curY);
-                    if (!startPos) startPos = { x: p.x, y: p.y };
-
-                    let tl = line
-                        .replace(/X[-+]?[0-9]*\.?[0-9]+/i, `X${p.x.toFixed(3)}`)
-                        .replace(/Y[-+]?[0-9]*\.?[0-9]+/i, `Y${p.y.toFixed(3)}`);
-
-                    if (matchI || matchJ) {
-                        const iVal = matchI ? parseFloat(matchI[1]) : 0;
-                        const jVal = matchJ ? parseFloat(matchJ[1]) : 0;
-                        let sI = iVal * design.scale, sJ = jVal * design.scale;
-                        if (mirrorX) sI = -sI;
-                        if (mirrorY) sJ = -sJ;
-                        let rI = sI * cosR - sJ * sinR;
-                        let rJ = sI * sinR + sJ * cosR;
-                        if (rotate90) { const tmp = rI; rI = rJ; rJ = -tmp; }
-                        const isMirrored = (mirrorX ? 1 : 0) ^ (mirrorY ? 1 : 0);
-                        if (isMirrored) {
-                            if (/^G2(?:\s|$)/.test(tl)) tl = tl.replace('G2', 'G3');
-                            else if (/^G3(?:\s|$)/.test(tl)) tl = tl.replace('G3', 'G2');
-                        }
-                        tl = tl.replace(/I[-+]?[0-9]*\.?[0-9]+/i, `I${rI.toFixed(3)}`)
-                               .replace(/J[-+]?[0-9]*\.?[0-9]+/i, `J${rJ.toFixed(3)}`);
-                    }
-                    buf.push(tl);
-                } else {
-                    buf.push(line);
-                }
-
-                if (buf.length >= YIELD_EVERY) yield* flush();
+function endDrag() {
+    if (!drag) return;
+    if (drag.type === 'move' && drag.moved) { pushHistory(drag.before); changed(); }
+    else if (drag.type === 'scale') { pushHistory(drag.before); changed(); }
+    else if (drag.type === 'marquee') {
+        const [ax, ay] = s2w(drag.x0, drag.y1), [bx, by] = s2w(drag.x1, drag.y0);
+        if (drag.x1 - drag.x0 > 2 || drag.y1 - drag.y0 > 2) {
+            for (const d of state.designs) {
+                const b = d.bounds();
+                if (!(b.minX > bx || b.maxX < ax || b.minY > by || b.maxY < ay)) state.sel.add(d.id);
             }
         }
-
-        const finalLine = startPos
-            ? `G0 X${startPos.x.toFixed(3)} Y${startPos.y.toFixed(3)}`
-            : 'G0 X0 Y0';
-        buf.push(finalLine);
-        yield* flush();
+        renderObjects(); syncArrange();
     }
+    drag = null;
+    canvas.style.cursor = spaceDown ? 'grab' : 'default';
+    requestDraw();
+}
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', endDrag);
+canvas.addEventListener('pointerleave', () => { if (!drag) $('cursorPos').textContent = 'X — Y —'; });
 
-    document.getElementById('startBtn').addEventListener('click', async () => {
-        if (isJobRunning) return;
-        isJobRunning = true;
-        document.getElementById('startBtn').disabled = true;
-        document.getElementById('pauseBtn').disabled = false;
-        document.getElementById('stopBtn').disabled = false;
-        showProgress(true);
+canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const r = canvas.getBoundingClientRect();
+    const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+    zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-dy * 0.0016));
+}, { passive: false });
 
-        const protocol = document.getElementById('protocol').value;
-        const rotate90 = document.getElementById('rotateOutput')?.checked;
-        const mirrorX = document.getElementById('mirrorX')?.checked;
-        const mirrorY = document.getElementById('mirrorY')?.checked;
+$('zoomIn').onclick = () => zoomAt(view.w / 2, view.h / 2, 1.25);
+$('zoomOut').onclick = () => zoomAt(view.w / 2, view.h / 2, 0.8);
+$('zoomFit').onclick = fitView;
+$('zoomLabel').onclick = fitView;
 
+// ═══ Objects list ════════════════════════════════════════════════════════════
+function renderObjects() {
+    const ul = $('objectList');
+    ul.innerHTML = '';
+    $('objEmpty').hidden = state.designs.length > 0;
+    for (let i = state.designs.length - 1; i >= 0; i--) {
+        const d = state.designs[i];
+        const li = document.createElement('li');
+        li.className = 'obj' + (state.sel.has(d.id) ? ' sel' : '');
+        const dots = document.createElement('div'); dots.className = 'obj-dots';
+        d.colors.slice(0, 5).forEach(c => { const dot = document.createElement('i'); dot.style.background = c; dots.appendChild(dot); });
+        const main = document.createElement('div'); main.className = 'obj-main';
+        const name = document.createElement('div'); name.className = 'obj-name'; name.textContent = d.name; name.title = d.name + ' — double-click to rename';
+        const meta = document.createElement('div'); meta.className = 'obj-meta';
+        meta.textContent = `${fmt(d.W)} × ${fmt(d.H)} mm · ${d.geom.paths.length} path${d.geom.paths.length === 1 ? '' : 's'}`;
+        main.append(name, meta);
+        const del = iconButton('i-trash', 'Delete');
+        del.onclick = (e) => { e.stopPropagation(); pushHistory(); state.designs = state.designs.filter(x => x !== d); state.sel.delete(d.id); changed(); };
+        li.append(dots, main, del);
+        li.onclick = (e) => {
+            if (e.shiftKey || e.ctrlKey || e.metaKey) state.sel.has(d.id) ? state.sel.delete(d.id) : state.sel.add(d.id);
+            else state.sel = new Set([d.id]);
+            renderObjects(); syncArrange(); requestDraw();
+        };
+        name.ondblclick = (e) => {
+            e.stopPropagation();
+            const inp = document.createElement('input'); inp.value = d.name;
+            name.replaceChildren(inp); inp.focus(); inp.select();
+            const done = (save) => { if (save && inp.value.trim()) { pushHistory(); d.name = inp.value.trim(); } renderObjects(); };
+            inp.onkeydown = (ev) => { if (ev.key === 'Enter') done(true); if (ev.key === 'Escape') done(false); ev.stopPropagation(); };
+            inp.onblur = () => done(true);
+        };
+        ul.appendChild(li);
+    }
+}
+
+function iconButton(icon, title, cls = 'icon-btn') {
+    const b = document.createElement('button');
+    b.className = cls; b.title = title; b.type = 'button';
+    b.innerHTML = `<svg class="i"><use href="#${icon}"/></svg>`;
+    return b;
+}
+
+// ═══ Arrange panel ═══════════════════════════════════════════════════════════
+function unionBounds(ds) { return pathsBounds(ds.map(d => { const b = d.bounds(); return { pts: [b.minX, b.minY, b.maxX, b.maxY] }; })); }
+
+function syncArrange() {
+    const sel = selected();
+    const panel = $('arrangePanel');
+    panel.classList.toggle('disabled', !sel.length);
+    const set = (id, v, dis = false) => { const el = $(id); if (document.activeElement !== el) el.value = v; el.disabled = dis; };
+    if (!sel.length) {
+        $('selInfo').textContent = 'No selection';
+        ['posX', 'posY', 'sizeW', 'sizeH', 'rotation'].forEach(id => set(id, ''));
+        return;
+    }
+    const u = unionBounds(sel);
+    set('posX', fmt(u.minX, 2)); set('posY', fmt(u.minY, 2));
+    if (sel.length === 1) {
+        const d = sel[0];
+        $('selInfo').textContent = d.name.length > 22 ? d.name.slice(0, 21) + '…' : d.name;
+        set('sizeW', fmt(d.W, 2)); set('sizeH', fmt(d.H, 2)); set('rotation', fmt(d.rot, 1));
+    } else {
+        $('selInfo').textContent = `${sel.length} objects`;
+        set('sizeW', fmt(u.w, 2)); set('sizeH', fmt(u.h, 2)); set('rotation', '', true);
+    }
+    $('groupBtn').disabled = sel.length < 2;
+    $('ungroupBtn').disabled = !sel.some(d => d.geom.paths.length > 1);
+    $('splitColorsBtn').disabled = !sel.some(d => d.geom.groups.size > 1);
+    $('fillBtn').disabled = !sel.length;
+}
+
+function edit(fn) {
+    const sel = selected();
+    if (!sel.length) return;
+    pushHistory();
+    fn(sel);
+    changed();
+}
+
+function scaleSelection(kx, ky) {
+    edit(sel => {
+        const u = unionBounds(sel);
+        for (const d of sel) {
+            const b0 = d.bounds();
+            d.sx *= kx; d.sy *= ky;
+            const b1 = d.bounds();
+            d.moveBy(u.minX + (b0.minX - u.minX) * kx - b1.minX, u.minY + (b0.minY - u.minY) * ky - b1.minY);
+        }
+    });
+}
+
+$('posX').addEventListener('change', e => { const v = parseFloat(e.target.value); if (!isFinite(v)) return syncArrange(); edit(sel => { const u = unionBounds(sel); sel.forEach(d => d.moveBy(v - u.minX, 0)); }); });
+$('posY').addEventListener('change', e => { const v = parseFloat(e.target.value); if (!isFinite(v)) return syncArrange(); edit(sel => { const u = unionBounds(sel); sel.forEach(d => d.moveBy(0, v - u.minY)); }); });
+const lockOn = () => $('lockAspect').classList.contains('on');
+for (const [id, axis] of [['sizeW', 'x'], ['sizeH', 'y']]) {
+    $(id).addEventListener('change', e => {
+        const v = parseFloat(e.target.value);
+        const sel = selected();
+        if (!(v > 0) || !sel.length) return syncArrange();
+        if (sel.length === 1) {
+            const d = sel[0];
+            const cur = axis === 'x' ? d.W : d.H;
+            if (!(cur > 0)) return syncArrange();
+            const k = v / cur;
+            edit(() => d.preserveCorner(() => {
+                if (axis === 'x' || lockOn()) d.sx *= k;
+                if (axis === 'y' || lockOn()) d.sy *= k;
+            }));
+        } else {
+            const u = unionBounds(sel);
+            const k = v / (axis === 'x' ? u.w : u.h);
+            if (!isFinite(k) || k <= 0) return syncArrange();
+            lockOn() ? scaleSelection(k, k) : scaleSelection(axis === 'x' ? k : 1, axis === 'y' ? k : 1);
+        }
+    });
+}
+$('lockAspect').onclick = () => {
+    const b = $('lockAspect'); b.classList.toggle('on');
+    b.querySelector('use').setAttribute('href', b.classList.contains('on') ? '#i-lock' : '#i-unlock');
+};
+$('rotation').addEventListener('change', e => {
+    const v = parseFloat(e.target.value);
+    if (!isFinite(v)) return syncArrange();
+    edit(sel => sel.forEach(d => d.preserveCorner(() => { d.rot = ((v % 360) + 360) % 360; }, 'center')));
+});
+const rotateBy = (deg) => edit(sel => sel.forEach(d => d.preserveCorner(() => { d.rot = (((d.rot + deg) % 360) + 360) % 360; }, 'center')));
+$('rotCCW').onclick = () => rotateBy(90);
+$('rotCW').onclick = () => rotateBy(-90);
+$('flipH').onclick = () => edit(sel => sel.forEach(d => d.preserveCorner(() => { d.flipX = !d.flipX; d.rot = (360 - d.rot) % 360; }, 'center')));
+$('flipV').onclick = () => edit(sel => sel.forEach(d => d.preserveCorner(() => { d.flipY = !d.flipY; d.rot = (360 - d.rot) % 360; }, 'center')));
+$('alignOrigin').onclick = () => edit(sel => { const u = unionBounds(sel), p = extrasPad(); sel.forEach(d => d.moveBy(p - u.minX, p - u.minY)); });
+$('alignCenter').onclick = () => edit(sel => {
+    const u = unionBounds(sel), o = jobOpts();
+    sel.forEach(d => d.moveBy((o.materialW - u.w) / 2 - u.minX, (o.materialH - u.h) / 2 - u.minY));
+});
+$('fitMaterial').onclick = () => {
+    const sel = selected(); if (!sel.length) return;
+    const u = unionBounds(sel), o = jobOpts(), p = extrasPad();
+    const k = Math.min((o.materialW - 2 * p) / u.w, (o.materialH - 2 * p) / u.h);
+    if (!(k > 0) || !isFinite(k)) return;
+    scaleSelection(k, k);
+    const u2 = unionBounds(selected());
+    selected().forEach(d => d.moveBy(p - u2.minX, p - u2.minY));
+    changed();
+};
+
+function duplicate() {
+    edit(sel => {
+        const clones = sel.map(d => { const c = d.clone(); c.name = d.name + ' copy'; c.moveBy(5, -5); return c; });
+        state.designs.push(...clones);
+        state.sel = new Set(clones.map(c => c.id));
+    });
+}
+function groupSel() {
+    const sel = selected(); if (sel.length < 2) return;
+    edit(() => {
+        const g = bakeDesign(sel.map(d => d.name.replace(/\.[^.]+$/, '')).slice(0, 2).join(' + ') + (sel.length > 2 ? ' …' : ''), sel.flatMap(d => d.worldPaths()));
+        const idx = Math.max(...sel.map(d => state.designs.indexOf(d)));
+        state.designs.splice(idx + 1, 0, g);
+        state.designs = state.designs.filter(d => !state.sel.has(d.id));
+        state.sel = new Set([g.id]);
+    });
+}
+/** split into shapes: each outer outline keeps the holes/parts inside it */
+function ungroupSel() {
+    const sel = selected().filter(d => d.geom.paths.length > 1);
+    if (!sel.length) return;
+    const plans = [];
+    for (const d of sel) {
+        const wp = d.worldPaths();
+        if (wp.length > 4000) { toast(`“${d.name}” has ${wp.length.toLocaleString()} paths — too many to ungroup. Try “Split colours”.`, 'warn'); return; }
+        const items = wp.map(p => ({ p, b: pathsBounds([p]) })).map(it => ({ ...it, area: it.b.w * it.b.h }));
+        items.sort((a, b) => b.area - a.area);
+        const roots = [];
+        for (const it of items) {
+            let parent = null;
+            for (const r of roots) {
+                if (!r.p.closed) continue;
+                const a = r.b, c = it.b;
+                if (c.minX >= a.minX && c.maxX <= a.maxX && c.minY >= a.minY && c.maxY <= a.maxY && (!parent || r.area < parent.area)) parent = r;
+            }
+            if (parent) parent.kids.push(it.p); else roots.push({ ...it, kids: [it.p] });
+        }
+        if (roots.length > 1) plans.push({ d, roots });
+    }
+    if (!plans.length) { toast('Nothing to ungroup — each selected object is a single shape.', 'info'); return; }
+    edit(() => {
+        const newSel = [];
+        for (const { d, roots } of plans) {
+            const parts = roots.map((r, i) => bakeDesign(`${d.name.replace(/\.[^.]+$/, '')} ${i + 1}`, r.kids));
+            state.designs.splice(state.designs.indexOf(d), 1, ...parts);
+            newSel.push(...parts.map(p => p.id));
+        }
+        state.sel = new Set(newSel);
+    });
+}
+function splitColors() {
+    const sel = selected().filter(d => d.geom.groups.size > 1);
+    if (!sel.length) return;
+    edit(() => {
+        const newSel = [];
+        for (const d of sel) {
+            const parts = d.colors.map(c => bakeDesign(`${d.name.replace(/\.[^.]+$/, '')} — ${state.layers.find(l => l.color === c)?.name || c}`, d.worldPaths(c)));
+            state.designs.splice(state.designs.indexOf(d), 1, ...parts);
+            newSel.push(...parts.map(p => p.id));
+        }
+        state.sel = new Set(newSel);
+    });
+}
+function deleteSel() {
+    if (!state.sel.size) return;
+    edit(() => { state.designs = state.designs.filter(d => !state.sel.has(d.id)); state.sel.clear(); });
+}
+$('duplicateBtn').onclick = duplicate;
+$('groupBtn').onclick = groupSel;
+$('ungroupBtn').onclick = ungroupSel;
+$('splitColorsBtn').onclick = splitColors;
+$('deleteBtn').onclick = deleteSel;
+$('selectAllBtn').onclick = () => { state.sel = new Set(state.designs.map(d => d.id)); renderObjects(); syncArrange(); requestDraw(); };
+
+// ═══ Colour layers ═══════════════════════════════════════════════════════════
+function recolor(from, to) {
+    if (from === to) return;
+    pushHistory();
+    for (const d of state.designs) if (d.geom.groups.has(from)) d.geom = recolorGeom(d.geom, from, to);
+    const fromL = state.layers.find(l => l.color === from);
+    const toL = state.layers.find(l => l.color === to);
+    if (toL) state.layers = state.layers.filter(l => l !== fromL);
+    else if (fromL) { if (fromL.name.startsWith(colorName(from))) fromL.name = colorName(to); fromL.color = to; }
+    changed();
+}
+
+function renderLayers() {
+    const ul = $('layerList');
+    if (document.activeElement && ul.contains(document.activeElement) && document.activeElement.classList.contains('layer-name')) return;
+    ul.innerHTML = '';
+    $('layerEmpty').hidden = state.layers.length > 0;
+    const job = jobCache;
+    state.layers.forEach((l, i) => {
+        const li = document.createElement('li');
+        li.className = 'layer' + (l.enabled ? '' : ' off');
+
+        const left = document.createElement('div'); left.className = 'layer-left';
+        const order = document.createElement('div'); order.className = 'layer-order';
+        const up = iconButton('i-up', 'Cut earlier'), down = iconButton('i-down', 'Cut later');
+        up.disabled = i === 0; down.disabled = i === state.layers.length - 1;
+        up.onclick = () => { pushHistory(); [state.layers[i - 1], state.layers[i]] = [state.layers[i], state.layers[i - 1]]; changed(); };
+        down.onclick = () => { pushHistory(); [state.layers[i + 1], state.layers[i]] = [state.layers[i], state.layers[i + 1]]; changed(); };
+        order.append(up, down);
+        const sw = document.createElement('label'); sw.className = 'swatch'; sw.style.background = l.color; 
+        const ci = document.createElement('input'); ci.type = 'color'; ci.value = /^#[0-9a-f]{6}$/i.test(l.color) ? l.color : '#000000';
+        ci.oninput = () => { sw.style.background = ci.value; };
+        ci.onchange = () => recolor(l.color, ci.value.toLowerCase());
+        sw.appendChild(ci);
+        left.append(order, sw);
+
+        const main = document.createElement('div'); main.className = 'layer-main';
+        const name = document.createElement('input'); name.className = 'layer-name'; name.value = l.name; name.spellcheck = false;
+        name.onchange = () => { l.name = name.value.trim() || colorName(l.color); };
+        name.onkeydown = (e) => { if (e.key === 'Enter') name.blur(); e.stopPropagation(); };
+        const meta = document.createElement('div'); meta.className = 'layer-meta';
+        const jl = job && job.layers.find(x => x.color === l.color);
+        const count = state.designs.reduce((s, d) => s + (d.geom.groups.get(l.color)?.length || 0), 0);
+        meta.innerHTML = `<b>#${i + 1}</b> · ${count} path${count === 1 ? '' : 's'}` + (jl ? ` · ${fmt(jl.length / 1000, 2)} m` : (l.enabled ? '' : ' · skipped'));
+        sw.title = `${l.color} — click to change colour; pick another layer’s colour to merge`;
+        main.append(name, meta);
+
+        const acts = document.createElement('div'); acts.className = 'layer-actions';
+        const eye = iconButton(l.enabled ? 'i-eye' : 'i-eye-off', l.enabled ? 'Included — click to skip this colour' : 'Skipped — click to include');
+        eye.onclick = () => { pushHistory(); l.enabled = !l.enabled; changed(); };
+        const cut = iconButton('i-scissors', 'Cut only this colour');
+        cut.onclick = () => startCut([l.color]);
+        const exp = iconButton('i-download', 'Export only this colour');
+        exp.onclick = () => exportFiles('all', S.protocol === 'hpgl' ? 'plt' : 'gcode', [l.color]);
+        acts.append(eye, cut, exp);
+
+        li.append(left, main, acts);
+        ul.appendChild(li);
+    });
+    updateCutButton();
+}
+
+$('mergeSimilarBtn').onclick = () => {
+    const TH = 60;
+    const keep = [], merges = [];
+    for (const l of state.layers) {
+        const target = keep.find(k => /^#[0-9a-f]{6}$/i.test(k.color) && /^#[0-9a-f]{6}$/i.test(l.color) && colorDistance(k.color, l.color) < TH);
+        if (target) merges.push([l.color, target.color]); else keep.push(l);
+    }
+    if (!merges.length) { toast('No near-duplicate colours found.', 'info'); return; }
+    pushHistory();
+    for (const [from, to] of merges) for (const d of state.designs) if (d.geom.groups.has(from)) d.geom = recolorGeom(d.geom, from, to);
+    state.layers = state.layers.filter(l => !merges.some(([f]) => f === l.color));
+    changed();
+    toast(`Merged ${merges.length} similar colour${merges.length === 1 ? '' : 's'}. Undo with Ctrl+Z.`, 'ok');
+};
+
+// ═══ Cutting ═════════════════════════════════════════════════════════════════
+const serial = new SerialManager();
+let running = false, cancelRun = false;
+
+function layersFor(colors) {
+    if (!colors) return state.layers;
+    return state.layers.filter(l => colors.includes(l.color)).map(l => ({ ...l, enabled: true }));
+}
+
+function updateCutButton() {
+    const n = state.layers.filter(l => l.enabled).length;
+    const layersMode = S.cutMode === 'layers';
+    $('cutBtnLabel').textContent = !serial.isConnected ? 'Connect & cut' : (layersMode && n > 1 ? `Cut ${n} colours` : 'Cut');
+    $('cutBtn').disabled = running || !state.designs.length;
+    $('cutModeHint').textContent = layersMode
+        ? 'Cuts one colour at a time and pauses so you can load the next vinyl.'
+        : 'Sends every colour in a single job (one sheet, or a pen plotter).';
+}
+
+function payloadFor(groups, opts) {
+    return S.protocol === 'hpgl' ? toHPGL(groups, opts) : toGCode(groups, opts);
+}
+
+function stepsFor(job, mode) {
+    const extras = job.extras.length ? job.extras : null;
+    if (mode === 'all') {
+        const groups = job.layers.map((l, i) => ({ paths: l.paths, color: l.color, pen: i + 1 }));
+        if (extras) groups.push({ paths: extras, color: '#000000', pen: 1 });
+        return [{ label: job.layers.length > 1 ? `${job.layers.length} colours` : job.layers[0].name, color: null, groups }];
+    }
+    return job.layers.map((l, i) => ({
+        label: l.name, color: l.color,
+        groups: [{ paths: l.paths, color: l.color, pen: i + 1 }, ...(extras ? [{ paths: extras, color: l.color, pen: i + 1 }] : [])],
+    }));
+}
+
+async function startCut(onlyColors) {
+    if (running) return;
+    if (!serial.supported) { toast('This browser can’t connect to the cutter. Use Chrome or Edge, or export a file instead.', 'error'); return; }
+    if (!serial.isConnected) { const ok = await connect(); if (!ok) return; }
+    const opts = jobOpts();
+    const job = buildJob(state.designs, layersFor(onlyColors), opts);
+    if (!job.layers.length) { toast('Nothing to cut — all colours are skipped or empty.', 'warn'); return; }
+    if (job.outside) {
+        const ok = await confirmDialog('Design goes past the material', 'Some paths (or the weed border / registration marks) are outside the material area. The blade may run off the vinyl. Cut anyway?', 'Cut anyway');
+        if (!ok) return;
+    }
+    const mode = onlyColors ? 'layers' : S.cutMode;
+    const steps = stepsFor(job, mode);
+    const prompt = mode === 'layers' && steps.length > 1;
+
+    setRunning(true);
+    cancelRun = false;
+    let completed = 0, aborted = false;
+    try {
+        for (let i = 0; i < steps.length; i++) {
+            if (cancelRun) { aborted = true; break; }
+            const st = steps[i];
+            if (prompt) {
+                const choice = await layerPrompt(i, steps.length, st);
+                if (choice === 'skip') continue;
+                if (choice !== 'cut') { aborted = true; break; }
+            }
+            const payload = payloadFor(st.groups, opts);
+            const label = steps.length > 1 ? `${i + 1}/${steps.length} · ${st.label}` : st.label;
+            setProgress(0, label);
+            serial.log(`Sending ${label} (${(payload.length / 1024).toFixed(1)} KB)…`);
+            const res = await serial.runJob(payload, {
+                protocol: S.protocol,
+                waitOk: S.protocol === 'gcode' && S.gWaitOk,
+                throttleMs: S.throttleOn ? Math.max(0, +S.throttleDelay || 0) : 0,
+                penUp: S.gPenUp, penDown: S.gPenDown,
+                onProgress: (f) => setProgress(f, label),
+            });
+            if (res === 'aborted') { aborted = true; break; }
+            completed++;
+            serial.log(`${label}: sent. The cutter runs from its own buffer now.`, 'info');
+        }
+    } catch (err) {
+        aborted = true;
+        toast(`Cut failed: ${err.message}`, 'error');
+        serial.log(`Job error: ${err.message}`, 'error');
+    }
+    setRunning(false);
+    if (!aborted && completed) toast(completed > 1 ? `All ${completed} colours sent to the cutter.` : 'Job sent to the cutter.', 'ok');
+    else if (aborted && completed) toast(`Stopped after ${completed} colour${completed === 1 ? '' : 's'}.`, 'warn');
+}
+
+function setRunning(on) {
+    running = on;
+    $('runControls').hidden = !on;
+    $('progressBox').hidden = !on;
+    $('cutBtn').hidden = on;
+    $('connPill').classList.toggle('busy', on);
+    $('connText').textContent = on ? 'Cutting…' : (serial.isConnected ? 'Connected' : 'Not connected');
+    setPauseLabel(false);
+    updateCutButton();
+}
+function setProgress(f, label) {
+    $('progressFill').style.width = (f * 100).toFixed(1) + '%';
+    $('progressText').textContent = `${label} — ${Math.round(f * 100)}% sent`;
+}
+function setPauseLabel(paused) {
+    const b = $('pauseBtn');
+    b.querySelector('use').setAttribute('href', paused ? '#i-play' : '#i-pause');
+    b.querySelector('span').textContent = paused ? 'Resume' : 'Pause';
+}
+serial.on('pause', setPauseLabel);
+$('pauseBtn').onclick = () => serial.paused ? serial.resume() : serial.pause();
+$('stopBtn').onclick = async () => {
+    cancelRun = true;
+    serial.abort();
+    try {
+        if (S.protocol === 'hpgl') { await serial.writeRaw('PU;\n'); await serial.writeRaw('PU0,0;\n'); }
+        else {
+            const le = LINE_ENDINGS[S.lineEnding] || '\r\n';
+            if (S.gPenUp) await serial.writeRaw(S.gPenUp + le);
+            await serial.writeRaw('G0 X0 Y0' + le);
+        }
+        serial.log('Stopped: blade lifted, returning to origin after the buffered moves.', 'warn');
+    } catch { }
+};
+$('cutBtn').onclick = () => startCut();
+
+function layerPrompt(i, n, st) {
+    return new Promise(resolve => {
+        const dlg = $('layerDialog');
+        $('ldStep').textContent = `Colour ${i + 1} of ${n}`;
+        $('ldSwatch').style.background = st.color || '#888';
+        $('ldTitle').textContent = `Load ${st.label.toLowerCase()} vinyl`;
+        $('ldText').textContent = i === 0
+            ? 'Put this colour’s vinyl in the cutter and set the origin, then press Cut.'
+            : 'Wait for the previous colour to finish cutting, swap in this colour’s vinyl at the same origin, then press Cut.';
+        dlg.returnValue = '';
+        dlg.onclose = () => resolve(dlg.returnValue || 'cancel');
+        dlg.showModal();
+    });
+}
+function confirmDialog(title, text, yes = 'Continue') {
+    return new Promise(resolve => {
+        const dlg = $('confirmDialog');
+        $('cdTitle').textContent = title; $('cdText').textContent = text; $('cdYes').textContent = yes;
+        dlg.returnValue = '';
+        dlg.onclose = () => resolve(dlg.returnValue === 'yes');
+        dlg.showModal();
+    });
+}
+
+// ═══ Connection ══════════════════════════════════════════════════════════════
+async function connect() {
+    const btn = $('connectBtn');
+    btn.disabled = true;
+    try {
+        serial.lineEnding = LINE_ENDINGS[S.lineEnding] || '\r\n';
+        return await serial.connect({ baudRate: +S.baudRate, flowControl: S.flowControl, dtr: S.dtr, rts: S.rts });
+    } catch (err) {
+        toast(`Couldn’t connect: ${err.message}`, 'error');
+        return false;
+    } finally { btn.disabled = false; }
+}
+serial.on('state', (on) => {
+    $('connPill').className = 'pill ' + (on ? 'on' : 'off');
+    $('connText').textContent = on ? 'Connected' : 'Not connected';
+    $('connectBtn').querySelector('span').textContent = on ? 'Disconnect' : 'Connect cutter';
+    $('connectBtn').classList.toggle('primary', !on);
+    if (!on && running) toast('Cutter disconnected during the job.', 'error');
+    updateCutButton();
+});
+$('connectBtn').onclick = async () => {
+    if (serial.isConnected) {
+        if (running && !(await confirmDialog('Disconnect while cutting?', 'The job will stop sending. The cutter may finish what is already in its buffer.', 'Disconnect'))) return;
+        cancelRun = true;
+        await serial.disconnect();
+    } else await connect();
+};
+
+// console
+const logEl = $('terminalLog');
+const termMode = () => document.querySelector('input[name=termMode]:checked').value;
+serial.on('log', (msg, type, bytes) => {
+    const div = document.createElement('div');
+    div.className = 'l-' + type;
+    let text = msg;
+    if (termMode() === 'hex' && bytes) text = Array.from(bytes).map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+    if (type === 'sent' && text.length > 400) text = text.slice(0, 400) + '…';
+    div.textContent = (type === 'sent' ? '→ ' : type === 'received' ? '← ' : '• ') + text;
+    logEl.appendChild(div);
+    while (logEl.childElementCount > 500) logEl.firstChild.remove();
+    logEl.scrollTop = logEl.scrollHeight;
+});
+$('clearLog').onclick = () => { logEl.innerHTML = ''; };
+$('manualCommand').addEventListener('keydown', async (e) => {
+    e.stopPropagation();
+    if (e.key !== 'Enter' || !e.target.value.trim()) return;
+    if (!serial.isConnected) { toast('Not connected.', 'warn'); return; }
+    try { serial.lineEnding = LINE_ENDINGS[S.lineEnding]; await serial.sendLine(e.target.value.trim()); e.target.value = ''; }
+    catch (err) { toast(err.message, 'error'); }
+});
+
+// jog / test
+async function sendRaw(text) {
+    if (!serial.isConnected) { toast('Connect the cutter first.', 'warn'); return false; }
+    if (running) { toast('Wait for the current job to finish.', 'warn'); return false; }
+    try { await serial.writeRaw(text); return true; } catch (err) { toast(err.message, 'error'); return false; }
+}
+document.querySelectorAll('[data-jog]').forEach(b => b.onclick = () => {
+    const [dx, dy] = b.dataset.jog.split(',').map(Number), st = +S.jogStep || 10;
+    const le = LINE_ENDINGS[S.lineEnding] || '\r\n';
+    sendRaw(S.protocol === 'hpgl' ? `PU;PR${dx * st * 40},${dy * st * 40};PA;\n` : `G91${le}G0 X${dx * st} Y${dy * st}${le}G90${le}`);
+});
+$('jogHome').onclick = () => sendRaw(S.protocol === 'hpgl' ? 'PU0,0;\n' : `G0 X0 Y0${LINE_ENDINGS[S.lineEnding] || '\r\n'}`);
+$('testCircleBtn').onclick = async () => {
+    if (!serial.isConnected) { toast('Connect the cutter first.', 'warn'); return; }
+    if (running) return;
+    const pts = new Float64Array(2 * 73);
+    for (let i = 0; i <= 72; i++) { const t = i / 72 * Math.PI * 2; pts[i * 2] = 20 + 10 * Math.cos(t); pts[i * 2 + 1] = 20 + 10 * Math.sin(t); }
+    const payload = payloadFor([{ paths: [{ closed: true, pts }], color: '#000000' }], { ...jobOpts(), park: 'origin' });
+    setRunning(true);
+    try { await serial.runJob(payload, { protocol: S.protocol, waitOk: S.protocol === 'gcode' && S.gWaitOk, onProgress: f => setProgress(f, 'Test circle (20 mm)') }); }
+    catch (err) { toast(err.message, 'error'); }
+    setRunning(false);
+};
+
+// ═══ Export ══════════════════════════════════════════════════════════════════
+const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'layer';
+function baseName() {
+    if (!state.designs.length) return 'cut-job';
+    const n = state.designs[0].name.replace(/\.[^.]+$/, '');
+    return slug(n) + (state.designs.length > 1 ? '-and-more' : '');
+}
+function download(name, text) {
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/octet-stream' }));
+    const a = Object.assign(document.createElement('a'), { href: url, download: name });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+async function exportFiles(scope, f, onlyColors) {
+    const opts = jobOpts();
+    if (f === 'svg') opts.overcut = 0;
+    const job = buildJob(state.designs, layersFor(onlyColors), opts);
+    if (!job.layers.length) { toast('Nothing to export — all colours are skipped or empty.', 'warn'); return; }
+    const files = [];
+    const base = baseName();
+    const one = onlyColors && job.layers.length === 1;
+    if (f === 'svg') {
+        if (scope === 'all') files.push([`${base}${one ? '-' + slug(job.layers[0].name) : ''}.svg`, toSVG(job.layers, job.extras, opts)]);
+        else job.layers.forEach((l, i) => files.push([`${base}-${i + 1}-${slug(l.name)}.svg`, toSVG([l], job.extras, opts)]));
+    } else {
+        const build = f === 'plt' ? toHPGL : toGCode;
+        if (scope === 'all' && !one) files.push([`${base}.${f}`, build(stepsFor(job, 'all')[0].groups, opts)]);
+        else stepsFor(job, 'layers').forEach((st, i) => files.push([`${base}${one ? '' : '-' + (i + 1)}-${slug(st.label)}.${f}`, build(st.groups, opts)]));
+    }
+    for (let i = 0; i < files.length; i++) {
+        download(...files[i]);
+        if (i < files.length - 1) await new Promise(r => setTimeout(r, 300));
+    }
+    toast(files.length > 1 ? `Exported ${files.length} files (one per colour).` : `Exported ${files[0][0]}`, 'ok');
+}
+$('exportBtn').onclick = (e) => { e.stopPropagation(); $('exportMenu').hidden = !$('exportMenu').hidden; };
+document.addEventListener('click', (e) => { if (!$('exportMenu').contains(e.target)) $('exportMenu').hidden = true; });
+document.querySelectorAll('[data-export]').forEach(b => b.onclick = () => {
+    $('exportMenu').hidden = true;
+    if (!state.designs.length) { toast('Open a design first.', 'warn'); return; }
+    exportFiles(b.dataset.export, b.dataset.fmt);
+});
+
+// ═══ Import ══════════════════════════════════════════════════════════════════
+let worker = null, workerSeq = 0;
+const workerJobs = new Map();
+function svgToPaths(text) {
+    if (!worker) {
+        worker = new Worker('./svg-worker.js');
+        worker.onmessage = (e) => { const j = workerJobs.get(e.data.id); if (j) { workerJobs.delete(e.data.id); e.data.type === 'done' ? j.resolve(e.data) : j.reject(new Error(e.data.error)); } };
+        worker.onerror = (e) => { workerJobs.forEach(j => j.reject(new Error(e.message || 'SVG worker crashed'))); workerJobs.clear(); worker = null; };
+    }
+    const id = ++workerSeq;
+    return new Promise((resolve, reject) => { workerJobs.set(id, { resolve, reject }); worker.postMessage({ id, svgText: text, units: S.svgUnits }); });
+}
+
+async function importFiles(fileList) {
+    for (const file of Array.from(fileList)) {
+        const ext = (file.name.split('.').pop() || '').toLowerCase();
+        const item = document.createElement('div');
+        item.className = 'loading-item';
+        item.innerHTML = '<span class="spinner"></span><span></span>';
+        item.lastChild.textContent = `Reading ${file.name}…`;
+        $('loadingList').appendChild(item);
         try {
-            if (protocol === 'hpgl') {
-                if (serial.onLog) serial.onLog('Streaming HPGL payload to cutter...', 'info');
-                const success = await serial.sendBulk(buildHPGLPayload(gcode.designs, rotate90, mirrorX, mirrorY), () => !isJobRunning);
-                if (success && serial.onLog) serial.onLog('Job sent! Cutter is now running independently.', 'info');
-            } else {
-                if (serial.onLog) serial.onLog('Streaming G-code payload to cutter...', 'info');
-                const success = await serial.sendBulk(buildGCodePayload(gcode.designs, rotate90, mirrorX, mirrorY), () => !isJobRunning);
-                if (success && serial.onLog) serial.onLog('Job sent! Cutter is now running independently.', 'info');
+            if (/^(png|jpe?g|webp|bmp|gif)$/.test(ext) || (file.type || '').startsWith('image/') && ext !== 'svg') {
+                await trace.openImage(file);
+                continue;
+            }
+            const text = await file.text();
+            let paths, warnings = null;
+            if (ext === 'svg' || /^\s*(<\?xml|<svg)/i.test(text.slice(0, 200))) {
+                const res = await svgToPaths(text);
+                paths = res.paths; warnings = res.warnings;
+            } else if (['plt', 'hpgl', 'hpg'].includes(ext) || /^\s*IN;/i.test(text)) paths = parseHPGL(text);
+            else paths = parseGCode(text);
+            if (!paths.length) { toast(`${file.name}: no cuttable paths found.`, 'error'); continue; }
+            addDesign(file.name, paths);
+            if (warnings) {
+                const w = [];
+                if (warnings.text) w.push(`${warnings.text} text object${warnings.text > 1 ? 's' : ''} skipped — convert text to paths/outlines first`);
+                if (warnings.images) w.push(`${warnings.images} embedded image${warnings.images > 1 ? 's' : ''} ignored`);
+                if (warnings.unknownColors?.length) w.push(`unrecognised colour ${warnings.unknownColors.slice(0, 2).join(', ')} treated as black`);
+                if (w.length) toast(`${file.name}: ${w.join('; ')}.`, 'warn', 8000);
             }
         } catch (err) {
-            console.error('Job error:', err);
-            if (serial.onLog) serial.onLog(`Job error: ${err.message}`, 'error');
-        }
+            toast(`${file.name}: ${err.message}`, 'error', 7000);
+        } finally { item.remove(); }
+    }
+}
 
-        isJobRunning = false;
-        document.getElementById('startBtn').disabled = false;
-        document.getElementById('pauseBtn').disabled = true;
-        document.getElementById('stopBtn').disabled = true;
-        showProgress(false);
-    });
+function addDesign(name, paths) {
+    pushHistory();
+    const d = new Design(name, paths);
+    const pad = extrasPad(), o = jobOpts();
+    let x = pad, y = pad;
+    if (state.designs.length) {
+        const u = unionBounds(state.designs);
+        if (u.maxX + 5 + d.W <= o.materialW) { x = u.maxX + 5 + (S.weedBorder || S.regMarks ? pad : 0); y = pad; }
+        else if (u.maxY + 5 + d.H <= o.materialH) { x = pad; y = u.maxY + 5 + (S.weedBorder || S.regMarks ? pad : 0); }
+    }
+    d.x = x; d.y = y;
+    state.designs.push(d);
+    state.sel = new Set([d.id]);
+    changed();
+    if (d.W + pad > o.materialW || d.H + pad > o.materialH) {
+        toast(`${name} is ${fmt(d.W)} × ${fmt(d.H)} mm — bigger than the material. Use “Fit” or set W/H in Arrange.`, 'warn', 8000);
+    }
+}
 
-    // Test Circle Button
-    document.getElementById('testCircleBtn').addEventListener('click', async () => {
-        const protocol = document.getElementById('protocol').value;
-        const log = (msg) => serial.onLog(msg, 'info');
-
-        if (protocol === 'hpgl') {
-            log("Sending HPGL Test Circle...");
-            const converter = new HPGLConverter();
-            // 20mm circle at 10,10
-            const cmds = converter.getCircle(10, 10, 20);
-            for (const cmd of cmds) {
-                await serial.send(cmd);
-                await new Promise(r => setTimeout(r, 100));
-            }
+// ═══ Trace & Fill ════════════════════════════════════════════════════════════
+const trace = initTrace({
+    toast,
+    addTraced(name, paths, { penWidth = 0, world = false, replace = null } = {}) {
+        if (!paths.length) return;
+        if (world) {
+            pushHistory();
+            const d = bakeDesign(name, paths);
+            d.penWidth = penWidth;
+            if (replace) {
+                const idx = Math.min(...replace.map(r => state.designs.indexOf(r)).filter(i => i >= 0));
+                state.designs = state.designs.filter(x => !replace.includes(x));
+                state.designs.splice(Math.max(0, Math.min(idx, state.designs.length)), 0, d);
+            } else state.designs.push(d);
+            state.sel = new Set([d.id]);
+            changed();
         } else {
-            log("Sending G-code Test Circle...");
-            // Simple G-code circle
-            const r = 20;
-            const steps = 36;
-            await serial.send("G21");
-            await serial.send("G90");
-            await serial.send("G0 X10 Y10");
-            for (let i = 0; i <= steps; i++) {
-                const angle = (i / steps) * Math.PI * 2;
-                const x = 10 + r * Math.cos(angle);
-                const y = 10 + r * Math.sin(angle);
-                await serial.send(`G1 X${x.toFixed(3)} Y${y.toFixed(3)}`);
-                await new Promise(r => setTimeout(r, 10));
-            }
-            await serial.send("G0 X0 Y0");
+            addDesign(name, paths);
+            const d = state.designs[state.designs.length - 1];
+            d.penWidth = penWidth;
+            requestDraw();
         }
-    });
-
-    document.getElementById('stopBtn').addEventListener('click', async () => {
-        isJobRunning = false;
-        document.getElementById('pauseBtn').disabled = true;
-        document.getElementById('stopBtn').disabled = true;
-        document.getElementById('startBtn').disabled = false;
-        const protocol = document.getElementById('protocol').value;
-        // Stop immediately, LIFT PEN, and return home
-        if (protocol === 'hpgl') {
-            await serial.send("PU;"); // explicitly lift pen first
-            await new Promise(r => setTimeout(r, 50)); // tiny delay
-            await serial.send("PU0,0;");
-        } else {
-            await serial.send("M0"); // Software stop
-            await serial.send("M5"); // Spindle/Laser off / Pen Up
-            await serial.send("G0 X0 Y0");
-        }
-    });
-
-    document.getElementById('pauseBtn').addEventListener('click', async () => {
-        isJobRunning = false; // Halts the chunk sending loop
-        document.getElementById('pauseBtn').disabled = true;
-        document.getElementById('startBtn').disabled = false;
-        const protocol = document.getElementById('protocol').value;
-        if (protocol === 'hpgl') {
-            await serial.send("PU;"); // lift pen
-        } else {
-            await serial.send("M0");
-            await serial.send("M5");
-        }
-        if (serial.onLog) serial.onLog('Job paused. Pen lifted.', 'warning');
-    });
-
-    // Jogging
-    const jogDistance = 10;
-    const jogMap = {
-        'jogUp': `G0 Y${jogDistance}`,
-        'jogDown': `G0 Y-${jogDistance}`,
-        'jogLeft': `G0 X-${jogDistance}`,
-        'jogRight': `G0 X${jogDistance}`
-    };
-
-    Object.entries(jogMap).forEach(([id, cmd]) => {
-        document.getElementById(id).addEventListener('click', () => {
-            serial.send(cmd);
-        });
-    });
-
-    document.getElementById('manualCommand').addEventListener('keypress', (e) => {
-        if (e.key === 'Enter') {
-            serial.send(e.target.value);
-            e.target.value = '';
-        }
-    });
+        toast(`${penWidth ? 'Contour fill' : 'Trace'} added: ${paths.length.toLocaleString()} paths.`, 'ok');
+    },
 });
+$('fillBtn').onclick = () => trace.openSelection(selected(), state.layers);
+$('traceBtn').onclick = () => { $('fileInput').accept = '.png,.jpg,.jpeg,.webp,.bmp,.gif'; $('fileInput').click(); setTimeout(() => { $('fileInput').accept = FILE_ACCEPT; }, 1000); };
+const FILE_ACCEPT = $('fileInput').accept;
+
+$('openBtn').onclick = () => $('fileInput').click();
+$('emptyOpenBtn').onclick = () => $('fileInput').click();
+$('fileInput').onchange = (e) => { importFiles(e.target.files); e.target.value = ''; };
+
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => { if ([...(e.dataTransfer?.types || [])].includes('Files')) { dragDepth++; $('dropOverlay').classList.add('active'); } });
+window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('dropOverlay').classList.remove('active'); } });
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', (e) => {
+    e.preventDefault(); dragDepth = 0; $('dropOverlay').classList.remove('active');
+    if (e.dataTransfer?.files?.length) importFiles(e.dataTransfer.files);
+});
+
+// ═══ Settings wiring ═════════════════════════════════════════════════════════
+function applySettingsToDom() {
+    document.querySelectorAll('[data-setting]').forEach(el => {
+        const k = el.dataset.setting, v = S[k];
+        if (el.type === 'checkbox') el.checked = !!v;
+        else if (el.type === 'radio') el.checked = el.value === v;
+        else if (el.tagName === 'BUTTON') el.classList.toggle('on', !!v);
+        else el.value = v ?? '';
+    });
+    refreshSettingUi();
+}
+function refreshSettingUi() {
+    document.querySelectorAll('[data-show-for]').forEach(el => { el.hidden = el.dataset.showFor !== S.protocol; });
+    document.querySelectorAll('.opt').forEach(opt => {
+        const cb = opt.querySelector('input[type=checkbox]'), extra = opt.querySelector('.opt-extra');
+        if (cb && extra) opt.classList.toggle('off', !cb.checked);
+    });
+    $('mirrorBadge').hidden = !S.mirror;
+    const mt = machineTransform(jobOpts());
+    const [hx, hy] = mt.from(0, 0), o = jobOpts();
+    const pos = `${hy > o.materialH / 2 ? 'top' : 'bottom'}-${hx > o.materialW / 2 ? 'right' : 'left'}`;
+    $('homeHint').textContent = `Machine 0,0 at ${pos} (orange target)`;
+    updateCutButton();
+}
+document.querySelectorAll('[data-setting]').forEach(el => {
+    const k = el.dataset.setting;
+    const handler = () => {
+        if (el.type === 'checkbox') S[k] = el.checked;
+        else if (el.type === 'radio') { if (!el.checked) return; S[k] = el.value; }
+        else if (el.tagName === 'BUTTON') { el.classList.toggle('on'); S[k] = el.classList.contains('on'); }
+        else S[k] = el.type === 'number' ? (el.value === '' ? '' : +el.value) : el.value;
+        saveSettings();
+        refreshSettingUi();
+        if (k === 'materialW' || k === 'materialH') fitView();
+        if (k === 'lineEnding') serial.lineEnding = LINE_ENDINGS[S.lineEnding];
+        if ((k === 'dtr' || k === 'rts') && serial.isConnected) serial.setSignals({ dataTerminalReady: S.dtr, requestToSend: S.rts });
+        invalidateJob();
+        requestDraw();
+    };
+    el.addEventListener(el.tagName === 'BUTTON' ? 'click' : 'change', handler);
+});
+
+// ═══ Keyboard ════════════════════════════════════════════════════════════════
+const typing = () => { const a = document.activeElement; return a && (a.tagName === 'INPUT' || a.tagName === 'SELECT' || a.tagName === 'TEXTAREA'); };
+window.addEventListener('keydown', (e) => {
+    if (document.querySelector('dialog[open]')) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); $('fileInput').click(); return; }
+    if (typing()) return;
+    const k = e.key.toLowerCase();
+    if (mod && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+    if (mod && k === 'y') { e.preventDefault(); redo(); return; }
+    if (mod && k === 'd') { e.preventDefault(); duplicate(); return; }
+    if (mod && k === 'g') { e.preventDefault(); e.shiftKey ? ungroupSel() : groupSel(); return; }
+    if (mod && k === 'a') { e.preventDefault(); $('selectAllBtn').click(); return; }
+    if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSel(); return; }
+    if (e.key === 'Escape') { state.sel.clear(); $('exportMenu').hidden = true; renderObjects(); syncArrange(); requestDraw(); return; }
+    if (e.key.startsWith('Arrow') && state.sel.size) {
+        e.preventDefault();
+        const st = e.shiftKey ? 10 : (e.altKey ? 0.1 : 1);
+        const dx = e.key === 'ArrowLeft' ? -st : e.key === 'ArrowRight' ? st : 0;
+        const dy = e.key === 'ArrowDown' ? -st : e.key === 'ArrowUp' ? st : 0;
+        edit(sel => sel.forEach(d => d.moveBy(dx, dy)));
+        return;
+    }
+    if (!mod && k === 'f') { fitView(); return; }
+    if (!mod && (k === '=' || k === '+')) { zoomAt(view.w / 2, view.h / 2, 1.25); return; }
+    if (!mod && k === '-') { zoomAt(view.w / 2, view.h / 2, 0.8); return; }
+    if (e.code === 'Space' && !spaceDown) { e.preventDefault(); spaceDown = true; if (!drag) canvas.style.cursor = 'grab'; }
+});
+window.addEventListener('keyup', (e) => { if (e.code === 'Space') { spaceDown = false; if (!drag) canvas.style.cursor = 'default'; } });
+window.addEventListener('beforeunload', (e) => { if (running) { e.preventDefault(); e.returnValue = ''; } });
+
+$('undoBtn').onclick = undo;
+$('redoBtn').onclick = redo;
+
+// ═══ Toasts ══════════════════════════════════════════════════════════════════
+function toast(msg, type = 'info', ms = 4500) {
+    const el = document.createElement('div');
+    el.className = `toast ${type}`;
+    el.textContent = msg;
+    $('toasts').appendChild(el);
+    while ($('toasts').childElementCount > 4) $('toasts').firstChild.remove();
+    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 250); }, ms);
+}
+
+// ═══ Boot ════════════════════════════════════════════════════════════════════
+if (!serial.supported) $('serialWarning').hidden = false;
+applySettingsToDom();
+updateUndoButtons();
+changed();
+
+// handy for debugging from the console
+window.rabbit = { state, S, getJob, importFiles, serial };
